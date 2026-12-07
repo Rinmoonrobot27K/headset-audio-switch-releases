@@ -1,7 +1,7 @@
 {
-  "version": "1.3.0",
+  "version": "1.3.1",
   "exe_url": "https://raw.githubusercontent.com/Rinmoonrobot27K/headset-audio-switch-releases/main/HeadsetAudioSwitch.exe",
-  "notes": "新增托盘「检查更新」功能，可从 GitHub 自动下载并更新；修复主窗口设备下拉框在接收器拔掉时被重置的问题。",
-  "date": "2026-12-08 01:40",
+  "notes": "主窗口新增「检查更新」按钮（之前只在托盘右键菜单里）。",
+  "date": "2026-12-08 01:52",
   "size": 67584
 }
