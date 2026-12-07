@@ -1,14 +1,20 @@
-﻿# 把当前编译产物发布到 GitHub 发布仓库（供程序自动更新）
+﻿# 一键发布：编译产物 + 源码 + 文档 同步到公开仓库
 #
 # 用法：
 #   powershell -ExecutionPolicy Bypass -File publish.ps1
 #   powershell -ExecutionPolicy Bypass -File publish.ps1 -Notes "修了xxx"
 #
-# 前置：先跑 build.ps1 生成 exe；本地需能访问发布仓库（已 clone 或首次自动 clone）
+# 前置：先跑 build.ps1；本机能访问 GitHub（需要已登录的 git 凭据）
+#
+# 发布内容（全部脱敏，不含本机设备 ID / 个人路径 / 诊断探针）：
+#   HeadsetAudioSwitch.exe   预编译程序
+#   version.json             版本清单（供程序自动更新）
+#   src/*.cs *.ps1 *.cmd     源码与脚本
+#   README.md CHANGELOG.md config.ini.example
 
 param(
     [string]$Notes = "",
-    [string]$RepoDir = "E:\ai工具\workbuddy\工作空间\耳机发布仓库"
+    [string]$RepoDir = ""
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,11 +23,15 @@ $srcDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $projRoot = Split-Path -Parent $srcDir
 $exeName = '耳机音频自动切换.exe'
 $exeSrc = Join-Path $projRoot $exeName
+$repoUrl = 'https://github.com/Rinmoonrobot27K/headset-audio-switch-releases.git'
 
 if (-not (Test-Path $exeSrc)) {
     Write-Host "找不到 exe，请先运行 build.ps1" -ForegroundColor Red
     exit 1
 }
+
+# 默认克隆到临时目录，避免把本机工作路径写进脚本
+if (-not $RepoDir) { $RepoDir = Join-Path $env:TEMP 'headset-releases' }
 
 # 从源码读版本号，避免手写版本与程序内不一致
 $cs = Get-Content (Join-Path $srcDir 'HeadsetAudioSwitch.cs') -Raw
@@ -31,40 +41,64 @@ $version = $m.Groups[1].Value
 
 Write-Host "=== 发布 v$version ===" -ForegroundColor Cyan
 
-# 准备发布仓库目录
-$repoUrl = 'https://github.com/Rinmoonrobot27K/headset-audio-switch-releases.git'
-if (-not (Test-Path $RepoDir)) {
-    Write-Host "首次发布，克隆发布仓库..."
+if (-not (Test-Path (Join-Path $RepoDir '.git'))) {
+    Write-Host "首次发布，克隆发布仓库到 $RepoDir"
     git clone $repoUrl $RepoDir
 }
+else {
+    Push-Location $RepoDir
+    git pull --ff-only 2>&1 | Out-Null
+    Pop-Location
+}
 
-# exe 用纯 ASCII 文件名，避免 raw 链接需要 URL 编码
-$exeDst = Join-Path $RepoDir 'HeadsetAudioSwitch.exe'
-Copy-Item $exeSrc $exeDst -Force
+# 1) 预编译程序：用纯 ASCII 文件名，方便直接链接下载
+Copy-Item $exeSrc (Join-Path $RepoDir 'HeadsetAudioSwitch.exe') -Force
 
-# 版本清单：程序启动时读这个文件比对版本
+# 2) 源码与脚本（tools 探针属于开发期工具，不随发布走）
+$srcFiles = @(
+    'HeadsetAudioSwitch.cs',
+    'build.ps1', 'deploy.ps1', 'install.ps1', 'uninstall.ps1',
+    'start.cmd', 'stop.cmd', 'stop.ps1'
+)
+$dstSrc = Join-Path $RepoDir 'src'
+if (-not (Test-Path $dstSrc)) { New-Item -ItemType Directory -Path $dstSrc | Out-Null }
+foreach ($f in $srcFiles) {
+    $p = Join-Path $srcDir $f
+    if (Test-Path $p) { Copy-Item $p (Join-Path $dstSrc $f) -Force }
+}
+
+# 3) 文档
+foreach ($f in @('README.md', 'CHANGELOG.md', 'config.ini.example')) {
+    $p = Join-Path $projRoot $f
+    if (Test-Path $p) { Copy-Item $p (Join-Path $RepoDir $f) -Force }
+}
+
+# 4) 版本清单
 $manifest = [ordered]@{
     version = $version
     exe_url = 'https://raw.githubusercontent.com/Rinmoonrobot27K/headset-audio-switch-releases/main/HeadsetAudioSwitch.exe'
     notes   = if ($Notes) { $Notes } else { "版本 $version" }
     date    = (Get-Date -Format 'yyyy-MM-dd HH:mm')
-    size    = (Get-Item $exeDst).Length
+    size    = (Get-Item (Join-Path $RepoDir 'HeadsetAudioSwitch.exe')).Length
 }
-$json = $manifest | ConvertTo-Json -Depth 3
-[System.IO.File]::WriteAllText((Join-Path $RepoDir 'version.json'), $json, (New-Object System.Text.UTF8Encoding($false)))
+[System.IO.File]::WriteAllText(
+    (Join-Path $RepoDir 'version.json'),
+    ($manifest | ConvertTo-Json -Depth 3),
+    (New-Object System.Text.UTF8Encoding($false)))
 
-# 提交并推送
+# 5) 提交推送
 Push-Location $RepoDir
 try {
     git add -A
-    $pending = git status --short
-    if (-not $pending) {
+    if (-not (git status --short)) {
         Write-Host "没有变化，无需发布" -ForegroundColor Yellow
         return
     }
     git -c core.quotepath=false commit -q -m "发布 v$version"
     git push origin main
-    Write-Host "=== 已推送 v$version ===" -ForegroundColor Green
+    Write-Host ""
+    Write-Host "=== 已发布 v$version ===" -ForegroundColor Green
+    Write-Host "  程序下载: https://github.com/Rinmoonrobot27K/headset-audio-switch-releases/raw/main/HeadsetAudioSwitch.exe"
     Write-Host "  版本清单: https://raw.githubusercontent.com/Rinmoonrobot27K/headset-audio-switch-releases/main/version.json"
 }
 finally {
