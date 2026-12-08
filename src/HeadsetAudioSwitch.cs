@@ -1777,6 +1777,20 @@ namespace Has
             return n.Replace("（未连接）", "").Replace("(未连接)", "").Trim();
         }
 
+        // 判断两个名字是否指向同一台设备。
+        // 在线枚举出来的名字常带设备类别前缀（如「扬声器 (...)」「麦克风阵列 (...)」），
+        // 而历史清单里存的是纯名字，所以用双向包含来判断。
+        // 太短的名字不做包含匹配，避免误判
+        static bool SameDevice(string a, string b)
+        {
+            string x = CleanName(a), y = CleanName(b);
+            if (string.IsNullOrEmpty(x) || string.IsNullOrEmpty(y)) return false;
+            if (x == y) return true;
+            if (x.Length >= 4 && y.Length >= 4)
+                return x.Contains(y) || y.Contains(x);
+            return false;
+        }
+
         void Fill(ComboBox cb, List<Device> current, List<Device> known, string cfgId, string cfgName)
         {
             cb.Items.Clear();
@@ -1787,6 +1801,11 @@ namespace Has
             foreach (var d in known)
             {
                 if (string.IsNullOrEmpty(d.Id) || seen.Contains(d.Id)) continue;
+                // 关键：如果这个离线项和某个在线设备同名，说明它是同一设备的历史 ID
+                // （端点被系统重建过），不该再单独列一条「未连接」。
+                // 注意在线设备的名字可能带「扬声器 (…)」前缀，清单里存的是纯名字，
+                // 所以这里用包含匹配而不是全等
+                if (current.Exists(c => SameDevice(c.Name, d.Name))) continue;
                 cb.Items.Add(new Device
                 {
                     Id = d.Id,
@@ -1796,11 +1815,15 @@ namespace Has
                 });
                 seen.Add(d.Id);
             }
-            // 兜底：配置里存过、但两个清单都没有的
+            // 兜底：配置里存过、但两个清单都没有的。
+            // 同样要排除「同名设备已在线」的情况，否则配置里那个旧 ID 会
+            // 一直挂一条「未连接」在列表底部
             if (!string.IsNullOrEmpty(cfgId) && !seen.Contains(cfgId))
             {
                 string nm = CleanName(string.IsNullOrEmpty(cfgName) ? cfgId : cfgName);
-                cb.Items.Add(new Device { Id = cfgId, Name = nm + "（未连接）", IsUsb = true });
+                bool sameNameOnline = current.Exists(c => SameDevice(c.Name, nm));
+                if (!sameNameOnline)
+                    cb.Items.Add(new Device { Id = cfgId, Name = nm + "（未连接）", IsUsb = true });
             }
         }
 
@@ -2978,7 +3001,7 @@ namespace Has
     // MAJOR 架构级变更 / MINOR 新增功能 / PATCH 修 bug
     public static class AppInfo
     {
-        public const string Version = "1.3.4";
+        public const string Version = "1.3.5";
         public const string BuildDate = "2026-12-08";
     }
 
@@ -3060,3 +3083,4 @@ namespace Has
         }
     }
 }
+

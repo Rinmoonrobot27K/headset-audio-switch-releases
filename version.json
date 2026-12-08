@@ -1,7 +1,7 @@
 {
-  "version": "1.3.4",
+  "version": "1.3.5",
   "exe_url": "https://raw.githubusercontent.com/Rinmoonrobot27K/headset-audio-switch-releases/main/HeadsetAudioSwitch.exe",
-  "notes": "修复设备下拉框里出现多条同名「未连接」设备的问题（音频端点 GUID 会变，改为同名只保留最新 ID）。",
-  "date": "2026-12-08 03:18",
-  "size": 68096
+  "notes": "修复设备列表里残留「（未连接）」项：同一设备的新旧端点 ID 不再各占一行。",
+  "date": "2026-12-09 03:45",
+  "size": 68608
 }
