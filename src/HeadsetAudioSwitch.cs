@@ -925,7 +925,28 @@ namespace Has
                                 }
                             }
                             if ((DateTime.Now - noReplySince).TotalSeconds >= 30)
-                                SetState(HeadsetState.NotResponding, "接收器已插好，但读不到耳机状态：开关一次耳机或拔插接收器");
+                            {
+                                // 冷启动阶段，重连 3 次都没救回来：
+                                // 按「耳机未开机」处理，切到音响。
+                                // 理由：开机后接收器固件不响应时，耳机大概率还没开，
+                                // 让声音先走音响是对的；戴上耳机开关一次就会恢复识别。
+                                // 运行中失联（曾读到过）不走这条路，避免正在听的时候声音被抢走
+                                if (!everRead && coldRetry >= 3)
+                                {
+                                    SetState(HeadsetState.Offline, "接收器已插，读不到耳机状态（按未开机处理）：开关一次耳机即可恢复识别");
+                                    if (Forced == HeadsetState.Unknown && applied != HeadsetState.Offline)
+                                    {
+                                        applied = HeadsetState.Offline;
+                                        if (firstSync && !cfg.SyncOnStart)
+                                            Log("启动时不切换（sync_on_start=0），仅记录状态：耳机离线（按未开机处理）");
+                                        else
+                                            ApplyGroup(HeadsetState.Offline);
+                                        firstSync = false;
+                                    }
+                                }
+                                else
+                                    SetState(HeadsetState.NotResponding, "接收器已插好，但读不到耳机状态：开关一次耳机或拔插接收器");
+                            }
                             else
                                 SetState(HeadsetState.NotResponding, "接收器无回包，正在继续尝试…");
                         }
@@ -3001,7 +3022,7 @@ namespace Has
     // MAJOR 架构级变更 / MINOR 新增功能 / PATCH 修 bug
     public static class AppInfo
     {
-        public const string Version = "1.3.6";
+        public const string Version = "1.3.7";
         public const string BuildDate = "2026-12-08";
     }
 

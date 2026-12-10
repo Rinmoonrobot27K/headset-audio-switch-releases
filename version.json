@@ -1,7 +1,7 @@
 {
-  "version": "1.3.6",
+  "version": "1.3.7",
   "exe_url": "https://raw.githubusercontent.com/Rinmoonrobot27K/headset-audio-switch-releases/main/HeadsetAudioSwitch.exe",
-  "notes": "区分「接收器没插」与「插了但没响应」：前者显示灰色「未检测到接收器」，后者显示橙色「接收器已插·无响应」。",
-  "date": "2026-12-10 20:55",
+  "notes": "冷启动读不到耳机状态时，按「耳机未开机」处理并自动切到音响，开机后声音不会再卡在耳机组。",
+  "date": "2026-12-10 23:10",
   "size": 68608
 }
