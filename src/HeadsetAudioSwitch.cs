@@ -909,10 +909,11 @@ namespace Has
                             //
                             // 但「冷启动」是例外：开机自启时打开的句柄常常是无效的，
                             // 表现就是从进程启动起一次都没读到过。这种情况重连有效。
-                            // 最多试 3 次（间隔 15/30/60 秒递增），之后交给设备事件
+                            // 最多试 3 次（间隔 10/15/20 秒，总计约 45 秒），之后交给设备事件。
+                            // 间隔不宜太长：开机后要尽快把声音放出来，不能让人干等一分半
                             if (!everRead && coldRetry < 3)
                             {
-                                double waitSec = coldRetry == 0 ? 15 : (coldRetry == 1 ? 30 : 60);
+                                double waitSec = coldRetry == 0 ? 10 : (coldRetry == 1 ? 15 : 20);
                                 if ((DateTime.Now - lastColdRetry).TotalSeconds >= waitSec)
                                 {
                                     coldRetry++;
@@ -3022,7 +3023,7 @@ namespace Has
     // MAJOR 架构级变更 / MINOR 新增功能 / PATCH 修 bug
     public static class AppInfo
     {
-        public const string Version = "1.3.7";
+        public const string Version = "1.3.8";
         public const string BuildDate = "2026-12-08";
     }
 
