@@ -859,14 +859,12 @@ namespace Has
         public void Run()
         {
             bool dongle = false;
-            int lastRaw = -1, fail = 0;
+            int lastRaw = -1;
             int lastObservedLink = -1;
             DateTime noReplySince = DateTime.MinValue;
             HeadsetState applied = HeadsetState.Unknown;
             bool firstSync = true;   // 启动后是否还没做过首次同步
             bool everRead = false;   // 本进程是否成功读到过数据
-            int coldRetry = 0;       // 冷启动阶段的重连次数
-            DateTime lastColdRetry = DateTime.MinValue;
             while (Running)
             {
                 try
@@ -882,7 +880,7 @@ namespace Has
                             Thread.Sleep(3000);
                             continue;
                         }
-                        fail = 0; lastRaw = -1; lastObservedLink = -1;
+                        lastRaw = -1; lastObservedLink = -1;
                         // 刚打开句柄时设备可能还在上一次关闭的恢复期，
                         // 立刻查询容易读空，留一点时间给它归位
                         Thread.Sleep(600);
@@ -891,48 +889,26 @@ namespace Has
                     int v = Dongle.QueryLink(600);
                     if (v < 0)
                     {
-                        if (fail == 0) noReplySince = DateTime.Now;
-                        fail++;
+                        if (noReplySince == DateTime.MinValue) noReplySince = DateTime.Now;
                         if (Dongle.WriteFailed)
                         {
                             // 写都写不进去，说明设备真的不在了，重建连接才有意义
                             Log("写入失败，接收器可能已拔出，重建连接");
                             Dongle.Close();
                             dongle = false;
-                            fail = 0;
+                            noReplySince = DateTime.MinValue;
                         }
                         else
                         {
-                            // 读超时一般不重连：实测运行中重连无效，而且频繁 Close/Open 会把内核的
-                            // HID 读写队列搞卡，之后新句柄也接不上。保持句柄继续读，
-                            // 等设备事件（耳机开关机 / 拔插）自然唤醒。
-                            //
-                            // 但「冷启动」是例外：开机自启时打开的句柄常常是无效的，
-                            // 表现就是从进程启动起一次都没读到过。这种情况重连有效。
-                            // 最多试 3 次（间隔 10/15/20 秒，总计约 45 秒），之后交给设备事件。
-                            // 间隔不宜太长：开机后要尽快把声音放出来，不能让人干等一分半
-                            if (!everRead && coldRetry < 3)
+                            // 读超时绝不 Close/Open 重连：冷启动不回包是固件行为，重连无效，
+                            // 且在 ReadFile 挂起时关句柄会由内核取消 IRP，反而可能把读管道打假死。
+                            // 保持句柄持续轮询，等耳机开关机或拔插自然唤醒即可。
+                            double noReplySec = (DateTime.Now - noReplySince).TotalSeconds;
+                            if (!everRead)
                             {
-                                double waitSec = coldRetry == 0 ? 10 : (coldRetry == 1 ? 15 : 20);
-                                if ((DateTime.Now - lastColdRetry).TotalSeconds >= waitSec)
-                                {
-                                    coldRetry++;
-                                    lastColdRetry = DateTime.Now;
-                                    Log("启动后一直读不到数据，重建连接（第 " + coldRetry + " 次）");
-                                    Dongle.Close();
-                                    dongle = false;
-                                    fail = 0;
-                                    lastRaw = -1;
-                                }
-                            }
-                            if ((DateTime.Now - noReplySince).TotalSeconds >= 30)
-                            {
-                                // 冷启动阶段，重连 3 次都没救回来：
-                                // 按「耳机未开机」处理，切到音响。
-                                // 理由：开机后接收器固件不响应时，耳机大概率还没开，
-                                // 让声音先走音响是对的；戴上耳机开关一次就会恢复识别。
-                                // 运行中失联（曾读到过）不走这条路，避免正在听的时候声音被抢走
-                                if (!everRead && coldRetry >= 3)
+                                // 冷启动阶段（从未成功读到过数据）：约 3 秒内无回包即按「耳机未开机」
+                                // 处理并切到音响，避免开机干等或误报警；戴上耳机开机后会立刻唤醒并切回。
+                                if (noReplySec >= 3)
                                 {
                                     SetState(HeadsetState.Offline, "接收器已插，读不到耳机状态（按未开机处理）：开关一次耳机即可恢复识别");
                                     if (Forced == HeadsetState.Unknown && applied != HeadsetState.Offline)
@@ -944,17 +920,23 @@ namespace Has
                                             ApplyGroup(HeadsetState.Offline);
                                         firstSync = false;
                                     }
+                                    TrackOutput();
                                 }
                                 else
-                                    SetState(HeadsetState.NotResponding, "接收器已插好，但读不到耳机状态：开关一次耳机或拔插接收器");
+                                    SetState(HeadsetState.NotResponding, "正在等待接收器响应…");
                             }
                             else
-                                SetState(HeadsetState.NotResponding, "接收器无回包，正在继续尝试…");
+                            {
+                                // 运行中失联（曾读到过）：不自动切回音响，避免听歌/语音中途声音被抢走
+                                if (noReplySec >= 30)
+                                    SetState(HeadsetState.NotResponding, "接收器已插好，但读不到耳机状态：开关一次耳机或拔插接收器");
+                                else
+                                    SetState(HeadsetState.NotResponding, "接收器无回包，正在继续尝试…");
+                            }
                         }
                         Thread.Sleep(cfg.PollMs);
                         continue;
                     }
-                    fail = 0;
                     noReplySince = DateTime.MinValue;
                     everRead = true;   // 句柄有效，以后失联就交给设备事件唤醒
                     int r = (v & 8) != 0 ? 1 : 0;
@@ -1010,7 +992,7 @@ namespace Has
                     try { Dongle.Drain(600); } catch { }
                     try { Dongle.Close(); } catch { }
                     dongle = false;
-                    fail = 0;
+                    noReplySince = DateTime.MinValue;
                     Thread.Sleep(2000);
                 }
             }
@@ -3023,7 +3005,7 @@ namespace Has
     // MAJOR 架构级变更 / MINOR 新增功能 / PATCH 修 bug
     public static class AppInfo
     {
-        public const string Version = "1.3.8";
+        public const string Version = "1.3.9";
         public const string BuildDate = "2026-12-08";
     }
 
