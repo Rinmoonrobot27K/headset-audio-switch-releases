@@ -878,7 +878,7 @@ namespace Has
                         dongle = Connect();
                         if (!dongle)
                         {
-                            SetState(HeadsetState.NoDongle, "未检测到接收器：请确认已插好（仍在重试）");
+                            SetState(HeadsetState.NoDongle, "未检测到接收器：请确认 USB 已插好（仍在重试）");
                             Thread.Sleep(3000);
                             continue;
                         }
@@ -925,7 +925,7 @@ namespace Has
                                 }
                             }
                             if ((DateTime.Now - noReplySince).TotalSeconds >= 30)
-                                SetState(HeadsetState.NotResponding, "接收器未响应：开关一次耳机或拔插接收器即可恢复");
+                                SetState(HeadsetState.NotResponding, "接收器已插好，但读不到耳机状态：开关一次耳机或拔插接收器");
                             else
                                 SetState(HeadsetState.NotResponding, "接收器无回包，正在继续尝试…");
                         }
@@ -1905,7 +1905,7 @@ namespace Has
                 case HeadsetState.Online: c = Theme.Green; t = "耳机在线"; break;
                 case HeadsetState.Offline: c = Theme.Gray; t = "耳机离线"; break;
                 case HeadsetState.NoDongle: c = Theme.Gray; t = "未检测到接收器"; break;
-                case HeadsetState.NotResponding: c = Theme.Orange; t = "接收器未响应"; break;
+                case HeadsetState.NotResponding: c = Theme.Orange; t = "接收器已插·无响应"; break;
                 default: c = Theme.Blue; t = "未知"; break;
             }
             dot.Fill = c;
@@ -2432,7 +2432,7 @@ namespace Has
                 case HeadsetState.Online: mini.SetStatus("● 耳机在线", Color.FromArgb(0x4A, 0xD3, 0x95)); break;
                 case HeadsetState.Offline: mini.SetStatus("● 耳机离线", Color.FromArgb(0x9A, 0x9A, 0xA0)); break;
                 case HeadsetState.NoDongle: mini.SetStatus("● 未检测到接收器", Color.FromArgb(0x9A, 0x9A, 0xA0)); break;
-                case HeadsetState.NotResponding: mini.SetStatus("● 接收器未响应", Color.FromArgb(0xF5, 0x9E, 0x0B)); break;
+                case HeadsetState.NotResponding: mini.SetStatus("● 接收器已插·无响应", Color.FromArgb(0xF5, 0x9E, 0x0B)); break;
                 default: mini.SetStatus("● 未知", Color.FromArgb(0x3B, 0x82, 0xF6)); break;
             }
             // 播放输出：设备列表必须实时枚举。用启动时的 devices 会漏掉
@@ -2734,7 +2734,7 @@ namespace Has
                 case HeadsetState.Online: return "耳机在线";
                 case HeadsetState.Offline: return "耳机离线";
                 case HeadsetState.NoDongle: return "未检测到接收器";
-                case HeadsetState.NotResponding: return "接收器未响应";
+                case HeadsetState.NotResponding: return "接收器已插但无响应";
                 default: return "状态未知";
             }
         }
@@ -3001,7 +3001,7 @@ namespace Has
     // MAJOR 架构级变更 / MINOR 新增功能 / PATCH 修 bug
     public static class AppInfo
     {
-        public const string Version = "1.3.5";
+        public const string Version = "1.3.6";
         public const string BuildDate = "2026-12-08";
     }
 
