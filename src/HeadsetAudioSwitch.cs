@@ -3331,6 +3331,14 @@ namespace Has
 
         void Exit()
         {
+            // 更新流程是从后台线程调 Exit 的，而退出过程要操作托盘/WPF 窗口，
+            // 必须先回到 UI 线程，否则会跨线程访问界面对象。
+            try
+            {
+                if (form != null && form.InvokeRequired) { form.BeginInvoke(new Action(Exit)); return; }
+            }
+            catch { }
+
             // 幂等：托盘"退出"和 --exit 命令可能同时到达，
             // 重复执行会把排空流程走两遍，很容易踩到挂起读
             if (System.Threading.Interlocked.Exchange(ref exiting, 1) == 1) return;
@@ -3472,6 +3480,9 @@ namespace Has
                     string ver = JsonField(json, "version");
                     string url = JsonField(json, "exe_url");
                     string notes = JsonField(json, "notes");
+                    string sizeStr = JsonField(json, "size");
+                    long expectSize = 0;
+                    long.TryParse(sizeStr, out expectSize);
                     if (string.IsNullOrEmpty(ver) || string.IsNullOrEmpty(url))
                     {
                         if (!silent) Balloon("检查更新失败：版本清单格式不对");
@@ -3486,9 +3497,32 @@ namespace Has
                     string text = "发现新版本 v" + ver + "\n\n当前版本：v" + AppInfo.Version
                         + (string.IsNullOrEmpty(notes) ? "" : "\n\n更新内容：\n" + notes)
                         + "\n\n是否现在更新？更新时托盘会消失几秒，程序会自动重启。";
-                    var r = MessageBox.Show(text, "检查更新",
-                        MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-                    if (r == DialogResult.Yes) ApplyUpdate(url, ver);
+                    // 用深色确认框，和主界面统一；后台线程必须切到 UI 线程弹。
+                    // 拿不到窗口时退回系统弹窗，保证功能不丢。
+                    System.Windows.MessageBoxResult r = System.Windows.MessageBoxResult.No;
+                    bool asked = false;
+                    try
+                    {
+                        if (form != null)
+                        {
+                            form.Dispatcher.Invoke(new Action(delegate
+                            {
+                                r = HeadsetUi.DarkDialog.Ask(form, "发现新版本 v" + ver, text,
+                                    "立即更新", "稍后", "关闭");
+                            }));
+                            asked = true;
+                        }
+                    }
+                    catch { asked = false; }
+                    if (!asked)
+                    {
+                        var rr = MessageBox.Show(text, "检查更新",
+                            MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                        r = rr == DialogResult.Yes
+                            ? System.Windows.MessageBoxResult.Yes
+                            : System.Windows.MessageBoxResult.No;
+                    }
+                    if (r == System.Windows.MessageBoxResult.Yes) ApplyUpdate(url, ver, expectSize);
                     else Log("发现新版本 v" + ver + "，用户暂不更新");
                 }
                 catch (Exception ex)
@@ -3501,7 +3535,7 @@ namespace Has
             t.Start();
         }
 
-        void ApplyUpdate(string url, string ver)
+        void ApplyUpdate(string url, string ver, long expectSize)
         {
             try
             {
@@ -3511,15 +3545,46 @@ namespace Has
                     wc.Headers.Add("User-Agent", "HeadsetAudioSwitch/" + AppInfo.Version);
                     wc.DownloadFile(url, tmp);
                 }
+
+                // 校验大小：网络中断会留下截断的 exe，直接覆盖上去程序就起不来了。
+                // 清单里带 size 就是为了这一步。
+                var fi = new System.IO.FileInfo(tmp);
+                if (expectSize > 0 && fi.Length != expectSize)
+                {
+                    Log("更新包大小不符：期望 " + expectSize + "，实际 " + fi.Length + "，已放弃");
+                    Balloon("更新包下载不完整，请稍后重试");
+                    try { System.IO.File.Delete(tmp); } catch { }
+                    return;
+                }
                 // exe 正在运行无法自替换：交给批处理，等本进程正常退出后覆盖并重启
                 string self = Application.ExecutablePath;
                 string bat = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "hs_apply_update.bat");
                 var sb = new StringBuilder();
                 sb.AppendLine("@echo off");
-                sb.AppendLine("timeout /t 3 /nobreak >nul");
-                sb.AppendLine("copy /y \"" + tmp + "\" \"" + self + "\" >nul");
-                sb.AppendLine("start \"\" \"" + self + "\"");
+                sb.AppendLine("setlocal enabledelayedexpansion");
+                sb.AppendLine("set SRC=" + tmp);
+                sb.AppendLine("set DST=" + self);
+                // 原来越等 3 秒就 copy，但本程序退出时要排空 HID（最长 10 秒），
+                // 3 秒时 exe 还被占用着 → copy 失败且无任何提示，用户以为更新了。
+                // 改成重试最多 60 秒，只有 copy 成功才重启新版本。
+                sb.AppendLine("set n=0");
+                sb.AppendLine(":retry");
+                sb.AppendLine("copy /y \"!SRC!\" \"!DST!\" >nul 2>&1");
+                sb.AppendLine("if not errorlevel 1 goto ok");
+                sb.AppendLine("set /a n+=1");
+                sb.AppendLine("if !n! geq 60 goto fail");
+                sb.AppendLine("timeout /t 1 /nobreak >nul");
+                sb.AppendLine("goto retry");
+                sb.AppendLine(":ok");
+                sb.AppendLine("start \"\" \"!DST!\"");
+                sb.AppendLine("del \"!SRC!\" >nul 2>&1");
                 sb.AppendLine("del \"%~f0\"");
+                sb.AppendLine("exit /b 0");
+                sb.AppendLine(":fail");
+                sb.AppendLine("echo [%DATE% %TIME%] update failed: target locked > \"!DST!.update.log\"");
+                sb.AppendLine("start \"\" \"!DST!\"");
+                sb.AppendLine("del \"%~f0\"");
+                sb.AppendLine("exit /b 1");
                 System.IO.File.WriteAllText(bat, sb.ToString(), Encoding.Default);
                 Log("已下载 v" + ver + "，准备重启完成更新");
                 Balloon("正在更新到 v" + ver + "，程序即将重启…");
@@ -3527,7 +3592,7 @@ namespace Has
                 psi.WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden;
                 psi.UseShellExecute = true;
                 System.Diagnostics.Process.Start(psi);
-                Thread.Sleep(400);   // 让气泡先显示出来
+                Thread.Sleep(600);   // 让气泡先显示出来（bat 会自己等到文件可写）
                 Exit();              // 走正常退出（含排空与关句柄），不强制结束
             }
             catch (Exception ex)
@@ -3542,7 +3607,7 @@ namespace Has
     // MAJOR 架构级变更 / MINOR 新增功能 / PATCH 修 bug
     public static class AppInfo
     {
-        public const string Version = "1.3.25";
+        public const string Version = "1.3.26";
         public const string BuildDate = "2026-12-08";
 
         /// <summary>

@@ -1,7 +1,7 @@
 {
-    "version":  "1.3.25",
-    "exe_url":  "https://raw.githubusercontent.com/Rinmoonrobot27K/headset-audio-switch-releases/main/HeadsetAudioSwitch.exe",
-    "notes":  "界面三处死代码修复：版本号、日志路径、日志页；补回未保存修改提示与关闭时保存；移除快捷键；游戏加加监控压制更稳；配置读写健壮性（原子写/损坏容错/poll 下限）；麦克风基线采样竞态修复",
-    "date":  "2026-12-12 18:51",
-    "size":  142336
+  "version": "1.3.26",
+  "exe_url": "https://raw.githubusercontent.com/Rinmoonrobot27K/headset-audio-switch-releases/main/HeadsetAudioSwitch.exe",
+  "notes": "修复自动更新链路：更新批处理改为重试直到文件可写（原来固定 3 秒会静默失败）、下载后校验大小、Exit 切回 UI 线程；更新确认框改为深色",
+  "date": "2026-12-12 19:01",
+  "size": 143872
 }
