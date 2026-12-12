@@ -465,8 +465,8 @@ namespace HeadsetUi
             string xaml =
                 "<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'" +
                        " xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='ScrollBar'>" +
-                  "<Setter Property='Width' Value='6'/>" +
-                  "<Setter Property='MinWidth' Value='6'/>" +
+                  "<Setter Property='Width' Value='3'/>" +
+                  "<Setter Property='MinWidth' Value='3'/>" +
                   "<Setter Property='Background' Value='Transparent'/>" +
                   "<Setter Property='Template'><Setter.Value>" +
                     "<ControlTemplate TargetType='ScrollBar'>" +
@@ -476,7 +476,7 @@ namespace HeadsetUi
                             "<Thumb Focusable='False'>" +
                               "<Thumb.Template>" +
                                 "<ControlTemplate TargetType='Thumb'>" +
-                                  "<Border CornerRadius='3' Background='#5AFFFFFF'/>" +
+                                  "<Border CornerRadius='2' Background='#A09ABEF5'/>" +
                                 "</ControlTemplate>" +
                               "</Thumb.Template>" +
                             "</Thumb>" +
