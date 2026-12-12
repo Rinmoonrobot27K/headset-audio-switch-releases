@@ -267,9 +267,30 @@ if ($IconOnly) {
 # 这台接收器的读管道会因此假死，只能靠拔插或重启系统恢复。
 $running = Get-Process | Where-Object { $_.ProcessName -like '*耳机音频*' -or $_.ProcessName -like '*HeadsetAudioSwitch*' }
 if ($running) {
-    Write-Host ("  检测到实例仍在运行：" + (($running | ForEach-Object { $_.Id }) -join ',')) -ForegroundColor Red
-    Write-Host "  请先在托盘图标上右键 → 退出，然后重新运行本脚本" -ForegroundColor Yellow
-    exit 1
+    Write-Host ("  检测到实例仍在运行：" + (($running | ForEach-Object { $_.Id }) -join ',')) -ForegroundColor Yellow
+    Write-Host "  发送正常退出命令（--exit，不杀进程）…" -ForegroundColor Yellow
+
+    # 用已部署的 exe 带 --exit 启动，它会通过命名管道通知运行中的实例正常退出
+    if (Test-Path $exeDst) {
+        try { Start-Process -FilePath $exeDst -ArgumentList '--exit' -Wait -WindowStyle Hidden } catch { }
+    }
+
+    # 最多等 20 秒（worker 线程 Join 需要时间，还要排空 HID 读）
+    $deadline = (Get-Date).AddSeconds(20)
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 500
+        $still = Get-Process | Where-Object { $_.ProcessName -like '*耳机音频*' -or $_.ProcessName -like '*HeadsetAudioSwitch*' }
+        if (-not $still) { break }
+    }
+
+    $still = Get-Process | Where-Object { $_.ProcessName -like '*耳机音频*' -or $_.ProcessName -like '*HeadsetAudioSwitch*' }
+    if ($still) {
+        Write-Host "  实例未在 20 秒内退出。" -ForegroundColor Red
+        Write-Host "  请手动在托盘右键 → 退出，然后重新运行本脚本。" -ForegroundColor Yellow
+        Write-Host "  【不会强杀】强杀会导致接收器假死，只能拔插 USB 恢复。" -ForegroundColor DarkGray
+        exit 1
+    }
+    Write-Host "  已正常退出" -ForegroundColor Green
 }
 Write-Host "  无实例在运行，继续" -ForegroundColor Green
 

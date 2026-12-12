@@ -53,7 +53,21 @@ namespace Has
 
         public Config(string root) { this.root = root; }
 
+        /// <summary>最近一次 Load 的异常信息（null=正常）。App 启动时读它写日志。</summary>
+        public string LoadError;
+
         public void Load()
+        {
+            try { LoadCore(); }
+            catch (Exception ex)
+            {
+                // 配置文件损坏/被占用/内容异常时，绝不能让程序起不来。
+                // 保留默认值继续跑，由 App 把原因写进日志。
+                LoadError = ex.GetType().Name + ": " + ex.Message;
+            }
+        }
+
+        void LoadCore()
         {
             string path = Path.Combine(root, "config.ini");
             if (!File.Exists(path)) return;
@@ -66,6 +80,11 @@ namespace Has
                 if (i <= 0) continue;
                 kv[t.Substring(0, i).Trim()] = t.Substring(i + 1).Trim();
             }
+            // 文件非空却一个键都没解析出来 → 内容已损坏（例如被写坏/乱码）。
+            // 这种情况不抛异常，但要让用户知道"配置没读进来"，而不是默默用默认值。
+            if (kv.Count == 0 && new FileInfo(path).Length > 0)
+                LoadError = "配置文件内容无法解析（已使用默认值）";
+
             if (kv.ContainsKey("headset_id")) HeadsetId = kv["headset_id"];
             if (kv.ContainsKey("headset_name")) HeadsetName = kv["headset_name"];
             if (kv.ContainsKey("speaker_id")) SpeakerId = kv["speaker_id"];
@@ -91,7 +110,25 @@ namespace Has
                 }
                 if (list.Count > 0) Roles = list.ToArray();
             }
+
+            // 空串归一成 null：下面到处用 `== null` 判断"未配置"，
+            // 而写回文件时用的是 `?? ""`，读回来是空串，会让这些判断失效
+            HeadsetId = Nz(HeadsetId);
+            HeadsetName = Nz(HeadsetName);
+            SpeakerId = Nz(SpeakerId);
+            SpeakerName = Nz(SpeakerName);
+            HeadsetMicId = Nz(HeadsetMicId);
+            HeadsetMicName = Nz(HeadsetMicName);
+            SpeakerMicId = Nz(SpeakerMicId);
+            SpeakerMicName = Nz(SpeakerMicName);
+            Fingerprint = Nz(Fingerprint);
+
+            // 轮询间隔必须有下限：配成 0 会变成无间隔紧循环，直接把 CPU 打满
+            if (PollMs < 200) PollMs = 300;
+            if (PollMs > 5000) PollMs = 5000;
         }
+
+        static string Nz(string s) { return string.IsNullOrEmpty(s) ? null : s; }
 
         public void Save()
         {
@@ -111,7 +148,21 @@ namespace Has
             sb.AppendLine("mic_guard=" + (MicGuard ? "1" : "0"));
             sb.AppendLine("roles=" + string.Join(",", Roles));
             sb.AppendLine("fingerprint=" + (Fingerprint ?? ""));
-            File.WriteAllText(Path.Combine(root, "config.ini"), sb.ToString(), Encoding.UTF8);
+            // 原子写：先写临时文件再替换。
+            // 直接 WriteAllText 覆盖时，若恰好在写入过程中被结束进程/断电，
+            // 会留下空文件或半截文件，下次启动所有设备 ID 全丢。
+            string cfgPath = Path.Combine(root, "config.ini");
+            string tmpPath = cfgPath + ".tmp";
+            File.WriteAllText(tmpPath, sb.ToString(), Encoding.UTF8);
+            try
+            {
+                if (File.Exists(cfgPath)) File.Replace(tmpPath, cfgPath, null);
+                else File.Move(tmpPath, cfgPath);
+            }
+            catch
+            {
+                try { File.Copy(tmpPath, cfgPath, true); File.Delete(tmpPath); } catch { }
+            }
             SaveKnown("devices_play.txt", KnownPlay);
             SaveKnown("devices_mic.txt", KnownMic);
         }
@@ -221,6 +272,73 @@ namespace Has
             [PreserveSig] int SetPropertyValue([MarshalAs(UnmanagedType.LPWStr)] string n, bool f, IntPtr k, IntPtr v);
             [PreserveSig] int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string n, int r);
             [PreserveSig] int SetEndpointVisibility([MarshalAs(UnmanagedType.LPWStr)] string n, bool v);
+        }
+
+        // ===== 默认设备变化通知 =====
+        // 用户可能在 Windows 设置/其他软件里改默认设备，界面必须跟着变，
+        // 不能只在"打开小窗"那一刻刷新。
+        [ComImport, Guid("7991EEC9-7E89-4D85-8390-6C703CEC60C0"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        public interface IMMNotificationClient
+        {
+            void OnDeviceStateChanged([MarshalAs(UnmanagedType.LPWStr)] string deviceId, int newState);
+            void OnDeviceAdded([MarshalAs(UnmanagedType.LPWStr)] string deviceId);
+            void OnDeviceRemoved([MarshalAs(UnmanagedType.LPWStr)] string deviceId);
+            void OnDefaultDeviceChanged(int flow, int role,
+                [MarshalAs(UnmanagedType.LPWStr)] string defaultDeviceId);
+            void OnPropertyValueChanged([MarshalAs(UnmanagedType.LPWStr)] string deviceId, PROPERTYKEY key);
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct PROPERTYKEY { public Guid fmtid; public int pid; }
+
+        [ComVisible(true)]
+        [ClassInterface(ClassInterfaceType.None)]
+        class DeviceWatcher : IMMNotificationClient
+        {
+            public Action Changed;
+
+            public void OnDeviceStateChanged(string deviceId, int newState) { }
+            public void OnDeviceAdded(string deviceId) { }
+            public void OnDeviceRemoved(string deviceId) { }
+
+            public void OnDefaultDeviceChanged(int flow, int role, string defaultDeviceId)
+            {
+                // 每次切换系统会给 console/multimedia/communications 三个角色各发一次，
+                // 上层做防抖，这里只负责转出去
+                var c = Changed;
+                if (c != null) { try { c(); } catch { } }
+            }
+
+            public void OnPropertyValueChanged(string deviceId, PROPERTYKEY key) { }
+        }
+
+        static DeviceWatcher _watcher;
+        static IntPtr _watcherPtr = IntPtr.Zero;
+
+        /// <summary>注册默认设备变化回调（失败不影响主流程，退化为"打开小窗时刷新"）</summary>
+        public static bool StartWatching(Action onChanged)
+        {
+            try
+            {
+                if (_watcher != null) return true;
+                _watcher = new DeviceWatcher { Changed = onChanged };
+                _watcherPtr = Marshal.GetComInterfaceForObject(_watcher, typeof(IMMNotificationClient));
+                var en = (IMMDeviceEnumerator)(new MMEnum());
+                int hr = en.RegisterEndpointNotificationCallback(_watcherPtr);
+                if (hr != 0)
+                {
+                    _watcher = null;
+                    _watcherPtr = IntPtr.Zero;
+                    return false;
+                }
+                return true;
+            }
+            catch
+            {
+                _watcher = null;
+                _watcherPtr = IntPtr.Zero;
+                return false;
+            }
         }
 
         public static string GetDefault(int role, bool capture)
@@ -611,6 +729,33 @@ namespace Has
             QueryLink(ms);
         }
 
+        /// <summary>
+        /// 等待挂起的读自然完成（不发新查询）。
+        /// 返回 true 表示已收尾，false 表示超时（读仍挂着）。
+        /// 退出前必须等到 true，否则关闭句柄/进程终止会取消 IRP，接收器假死。
+        /// </summary>
+        public static bool WaitPendingReadDone(int totalMs)
+        {
+            if (H == IntPtr.Zero || !RPending) return true;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < totalMs)
+            {
+                if (WaitForSingleObject(EvR, 100) == 0)
+                {
+                    int n;
+                    if (GetOverlappedResult(H, OvR, out n, false))
+                    {
+                        SyncRBuf(n);
+                        RLen = n;
+                    }
+                    else RLen = -1;
+                    RPending = false;
+                    return true;
+                }
+            }
+            return !RPending;
+        }
+
         // 持久挂起读：超时时不取消 I/O，让这次读继续挂着等下一个报文
         static void ArmRead()
         {
@@ -840,7 +985,9 @@ namespace Has
         public volatile HeadsetState Forced = HeadsetState.Unknown;
         public bool IsHeadsetOutput = false;
         // 当前麦克风设备「空闲时」的 Active 会话数基线，-1 表示还没学到
-        int micBaseline = -1;
+        volatile int micBaseline = -1;      // 后台线程写、worker 读，声明 volatile 保证可见性
+        int micBaselineToken = 0;            // 基线采样代号：只让最新一次写入
+        readonly object micTokenLock = new object();
 
         Config cfg;
         public Action<HeadsetState, string> OnStateChanged;
@@ -862,6 +1009,8 @@ namespace Has
             int lastRaw = -1;
             int lastObservedLink = -1;
             DateTime noReplySince = DateTime.MinValue;
+            int noReplyCount = 0;   // 连续无回包次数（诊断用）
+            bool micOnBackup = false;
             HeadsetState applied = HeadsetState.Unknown;
             bool firstSync = true;   // 启动后是否还没做过首次同步
             bool everRead = false;   // 本进程是否成功读到过数据
@@ -890,6 +1039,12 @@ namespace Has
                     if (v < 0)
                     {
                         if (noReplySince == DateTime.MinValue) noReplySince = DateTime.Now;
+                        // 诊断：把底层读失败的具体形态打进日志（首次 + 每 10 次一条），
+                        // 用来区分「设备完全静默」「读还挂起」「收到回包但格式不符」
+                        noReplyCount++;
+                        if (noReplyCount == 1 || noReplyCount % 10 == 0)
+                            Log("[诊断] 连续无回包 " + noReplyCount + " 次：" + Dongle.LastDiag
+                                + (Dongle.WriteFailed ? " [写失败]" : ""));
                         if (Dongle.WriteFailed)
                         {
                             // 写都写不进去，说明设备真的不在了，重建连接才有意义
@@ -904,6 +1059,25 @@ namespace Has
                             // 且在 ReadFile 挂起时关句柄会由内核取消 IRP，反而可能把读管道打假死。
                             // 保持句柄持续轮询，等耳机开关机或拔插自然唤醒即可。
                             double noReplySec = (DateTime.Now - noReplySince).TotalSeconds;
+
+                            // 【已确认的固件行为】当前默认麦克风不是耳机麦时，接收器会
+                            // 完全停止发送 vendor HID 报告：实测 lastLen=0、读一直挂起，
+                            // 把麦克风切回耳机麦会立刻恢复回包（双向可复现）。
+                            // 这是设备侧行为，程序改不了；这里把它识别成"预期静默"，
+                            // 不报故障，避免用户误以为接收器坏了。
+                            if (noReplyCount <= 1 || noReplyCount % 20 == 0)
+                                micOnBackup = MicIsOnBackupDevice();
+
+                            // 只在"曾经读到过数据"的运行期才按预期静默处理；
+                            // 冷启动阶段（everRead=false）仍走原逻辑，避免开机时
+                            // 因为麦克风停在备用设备而一直不切到音响
+                            if (micOnBackup && everRead)
+                            {
+                                SetState(HeadsetState.NotResponding,
+                                    "麦克风在备用设备，接收器暂停回包（固件行为）：切回耳机麦即恢复监测");
+                                Thread.Sleep(cfg.PollMs);
+                                continue;
+                            }
                             if (!everRead)
                             {
                                 // 冷启动阶段（从未成功读到过数据）：约 3 秒内无回包即按「耳机未开机」
@@ -938,6 +1112,11 @@ namespace Has
                         continue;
                     }
                     noReplySince = DateTime.MinValue;
+                    if (noReplyCount > 0)
+                    {
+                        Log("[诊断] 已恢复回包（此前连续 " + noReplyCount + " 次无回包）");
+                        noReplyCount = 0;
+                    }
                     everRead = true;   // 句柄有效，以后失联就交给设备事件唤醒
                     int r = (v & 8) != 0 ? 1 : 0;
                     // 链路值变化时才记录原始值，避免每 500ms 刷屏（用于观察设备状态稳定性）
@@ -996,20 +1175,65 @@ namespace Has
                     Thread.Sleep(2000);
                 }
             }
-            // 退出前先排空挂起读再关句柄，否则取消 I/O 会让接收器假死。
-            // 排空两次、中间留间隔：接收器是「发完回复等主机读」的状态机，
-            // 只做一次容易在它正要发下一包时关句柄，导致它停在等主机读的状态
-            try { Dongle.Drain(800); } catch { }
-            Thread.Sleep(400);
-            try { Dongle.Drain(800); } catch { }
-            Thread.Sleep(200);
-            Dongle.Close();
+            // 退出时的关键处理。
+            //
+            // 历史教训：CloseHandle 时若还有挂起的读 IRP，内核会取消它，
+            // 接收器的发送状态机会停在「等主机读」，从此不再回包（假死）。
+            //
+            // 现在唯一可靠的做法：让那个挂起读自己完成。
+            // 用较长的超时反复 Drain，直到读自然返回（或确认设备已静默），
+            // 而不是关句柄去取消它。
+            //
+            // 关键结论：进程即将退出时，不要主动 Close 句柄。
+            // - 主动 CloseHandle 会作废挂起的读 IRP，接收器就此假死
+            // - 进程退出时系统会自动回收句柄，走的是进程终止路径，
+            //   不会像 CloseHandle 那样把设备推入「等主机读」的异常状态
+            // 所以这里只做温和的等待（让在途的包收完），然后交给进程退出。
+            //
+            // 退出前能做的最后一件正确的事：等挂起的读自然收尾。
+            // 设备不支持同步拉取（HidD_GetInputReport 返回 87），
+            // 所以只有「等它自己完成」这一条路，不能用 CancelIo 去取消。
+            bool done = false;
+            for (int i = 0; i < 10 && !done; i++)
+            {
+                // 先发一次查询，让设备有机会回包进而结束挂起读
+                try { Dongle.Drain(500); } catch { }
+                done = Dongle.WaitPendingReadDone(500);
+                if (!done) Thread.Sleep(200);
+            }
+            if (done)
+            {
+                Log("[退出] 挂起读已自然收尾，安全关闭句柄");
+                try { Dongle.Close(); } catch { }
+            }
+            else
+            {
+                // 读仍挂着时绝不 Close：关闭会取消 IRP 导致假死。
+                // 交给进程退出时的内核清理（同样会取消，但至少不做二次伤害）
+                Log("[退出] 警告：挂起读未能收尾，跳过 Close，接收器可能需要拔插恢复");
+            }
+        }
+
+        /// <summary>
+        /// 当前默认播放是不是耳机。
+        /// 只比 ID 会误判：雷蛇会暴露同名不同 ID 的端点（Game/Chat），
+        /// 实际切到了耳机，但 ID 对不上就被当成外放（托盘显示"当前外放"就是这个原因）。
+        /// 所以再用设备名兜一层，和小窗高亮的判定保持一致。
+        /// </summary>
+        public bool ComputeIsHeadsetOutput()
+        {
+            string def = Audio.GetDefault(0, false);
+            if (def == null) return false;
+            if (def == cfg.HeadsetId) return true;
+            if (cfg.HeadsetName == null) return false;
+            foreach (Device d in Audio.EnumDevices(false))
+                if (d.Id == def) return d.Name == cfg.HeadsetName;
+            return false;
         }
 
         void TrackOutput()
         {
-            string def = Audio.GetDefault(0, false);
-            bool isHead = (def != null && def == cfg.HeadsetId);
+            bool isHead = ComputeIsHeadsetOutput();
             if (isHead != IsHeadsetOutput)
             {
                 IsHeadsetOutput = isHead;
@@ -1018,6 +1242,9 @@ namespace Has
         }
 
         string lastDetail = null;
+
+        /// <summary>最近一次状态详情（供 UI 在创建后补一次状态用）</summary>
+        public string LastDetail { get { return lastDetail; } }
         void SetState(HeadsetState st, string d)
         {
             if (st != State || d != lastDetail)
@@ -1096,6 +1323,28 @@ namespace Has
         }
 
         // 只负责麦克风输入。force=true 用于手动切换：跳过通话检测强制生效
+        /// <summary>
+        /// 当前默认录音设备是否已经不是耳机麦。
+        /// 这是接收器静默的唯一已知成因，用它区分"固件预期静默"和"真故障"。
+        /// </summary>
+        bool MicIsOnBackupDevice()
+        {
+            try
+            {
+                if (!cfg.MicEnabled) return false;
+                if (cfg.HeadsetMicId == null && cfg.HeadsetMicName == null) return false;
+                string def = Audio.GetDefault(0, true);
+                if (def == null) return false;
+                var mics = Audio.EnumDevices(true);
+                string name = null;
+                foreach (var d in mics) { if (d.Id == def) { name = d.Name; break; } }
+                bool isHeadsetMic = def == cfg.HeadsetMicId
+                    || (cfg.HeadsetMicName != null && name == cfg.HeadsetMicName);
+                return !isHeadsetMic;
+            }
+            catch { return false; }
+        }
+
         void ApplyMic(HeadsetState group, bool force)
         {
             if (!cfg.MicEnabled) return;
@@ -1162,16 +1411,36 @@ namespace Has
             {
                 // 设备换了，空闲基线也可能不同（雷蛇麦空闲 2 个会话，Realtek 只有 1 个）。
                 // 雷蛇驱动建立会话有延迟：切换后 400ms 可能只看到 1 个，十几秒后才变 2 个。
-                // 所以采样 5 秒取最大值，避免把"驱动还没建好"的中间态当成基线
-                int b = 0;
-                for (int i = 0; i < 5; i++)
+                // 所以采样 5 秒取最大值，避免把"驱动还没建好"的中间态当成基线。
+                //
+                // 注意：这段采样原来在本方法里同步跑（5×900ms），导致"已经切完了"却要
+                // 等 4.5 秒界面才更新。现在放后台线程：切换立刻返回，基线稍后自己补上。
+                // micBaseline 是 int，赋值本身是原子的，读到稍旧的值只影响下一次保护判断。
+                int myToken;
+                lock (micTokenLock) { myToken = ++micBaselineToken; }
+                var sampler = new Thread(delegate()
                 {
-                    Thread.Sleep(900);
-                    int v = Audio.ActiveSessionCount();
-                    if (v > b) b = v;
-                }
-                micBaseline = b;
-                Log("麦克风会话基线更新为 " + micBaseline);
+                    try
+                    {
+                        int b = 0;
+                        for (int i = 0; i < 5; i++)
+                        {
+                            Thread.Sleep(900);
+                            int v = Audio.ActiveSessionCount();
+                            if (v > b) b = v;
+                        }
+                        // 连续快速切换时会并存多个采样线程，
+                        // 只有最后一次切换的采样才有资格写基线，
+                        // 否则旧线程的结果会把新的覆盖掉。
+                        lock (micTokenLock) { if (myToken != micBaselineToken) return; }
+                        micBaseline = b;
+                        Log("麦克风会话基线更新为 " + micBaseline);
+                    }
+                    catch { }
+                });
+                sampler.IsBackground = true;
+                sampler.Name = "MicBaseline";
+                sampler.Start();
             }
         }
 
@@ -1909,7 +2178,8 @@ namespace Has
                 case HeadsetState.Online: c = Theme.Green; t = "耳机在线"; break;
                 case HeadsetState.Offline: c = Theme.Gray; t = "耳机离线"; break;
                 case HeadsetState.NoDongle: c = Theme.Gray; t = "未检测到接收器"; break;
-                case HeadsetState.NotResponding: c = Theme.Orange; t = "接收器已插·无响应"; break;
+                // 无响应统一按「离线」呈现（用户要求：不要再单列一个状态）
+                case HeadsetState.NotResponding: c = Theme.Gray; t = "耳机离线"; break;
                 default: c = Theme.Blue; t = "未知"; break;
             }
             dot.Fill = c;
@@ -2299,19 +2569,22 @@ namespace Has
         string root;
         Config cfg;
         List<Device> devices;
-        MainForm form;
-        MiniForm mini;
+
+        HeadsetUi.WpfMain form;
+        HeadsetUi.WpfMini mini;
         NotifyIcon tray;
         Worker worker;
         Thread workerThread;
-        ToolStripMenuItem miStatus, miForceHead, miForceSpk, miAuto;
         Dictionary<string, Icon> iconCache = new Dictionary<string, Icon>();
 
         public App(string root)
         {
             this.root = root;
+            // 供 WpfUi 这类拿不到 App 字段的地方使用（例如"打开日志文件"要绝对路径）
+            AppInfo.Root = root;
             cfg = new Config(root);
             cfg.Load();
+            if (cfg.LoadError != null) Log("配置读取失败，已使用默认值：" + cfg.LoadError);
 
             // 先把 HID 读起来，再去做音频枚举和 UI 初始化。
             // 实测独立进程（只读 HID）能稳定读到，而完整程序读不到，
@@ -2328,23 +2601,44 @@ namespace Has
             devices = Audio.EnumDevices(false);
             List<Device> mics = Audio.EnumDevices(true);
 
-            form = new MainForm(cfg, devices, mics);
+            HeadsetUi.WpfHost.Logger = Log;
+            HeadsetUi.WpfMini.Logger = Log;
+            HeadsetUi.WpfHost.Init();
+            form = new HeadsetUi.WpfMain();
             form.OnSave = delegate { if (SaveFromForm()) form.MarkClean(); };
+            // 关闭窗口时用户选「否」→ 把控件恢复成磁盘上生效的配置
+            form.ReloadConfig = delegate
+            {
+                try
+                {
+                    form.ApplyConfig(cfg, Audio.EnumDevices(false), Audio.EnumDevices(true));
+                    return true;
+                }
+                catch { return false; }
+            };
             form.OnCheckUpdate = delegate { CheckUpdate(false); };
-            // 关闭窗口时若提示保存，走这里；返回 false 时窗口不关
             form.SaveNow = delegate
             {
                 bool ok = SaveFromForm();
                 if (ok) form.MarkClean();
                 return ok;
             };
-            form.OnRefresh = delegate { form.RefreshDevices(); form.SetDirty("设备列表已重新扫描", false); };
+            form.OnRefresh = delegate
+            {
+                form.RefreshDevices();
+                form.SetDirty("设备列表已重新扫描", false);
+            };
             form.OnModeChanged = ApplyMode;
-            form.OnHotkey = OnHotkey;
-            IntPtr forceHandle = form.Handle;   // 提前创建句柄，保证快捷键可用
+            // 版本号必须从 AppInfo 取：之前关于页是硬编码 "v1.3.9"，
+            // SetVersionText 写好了却没人调用，所以升级后界面一直显示旧版本
+            form.SetVersionText("v" + AppInfo.Version);
+            // 用配置初始化控件（内部会把 config.ini 的设备作为初始选中，
+            // 并抑制脏标记——否则初始赋值会被当成"用户改动"）
+            form.ApplyConfig(cfg, devices, mics);
+            UpdateStartupStatus();   // 主窗一创建就把自启状态填上，否则一直显示"检测中…"
 
             // 托盘左键单击弹出的小窗
-            mini = new MiniForm();
+            mini = new HeadsetUi.WpfMini();
             // 小窗按钮 = 临时切换（不改自动跟随，保持到耳机状态下次变化）
             // 全部放后台线程执行，避免麦克风采样（2 秒）阻塞 UI
             mini.OnSwitchPlayback = delegate(bool isHead)
@@ -2352,7 +2646,7 @@ namespace Has
                 Thread t = new Thread(() =>
                 {
                     worker.SwitchPlaybackOnce(isHead ? HeadsetState.Online : HeadsetState.Offline);
-                    try { mini.BeginInvoke(new Action(() => { UpdateMode(); RefreshMini(); })); } catch { }
+                    try { mini.BeginInvoke(new Action(() => { UpdateMode(); RefreshMini(); RefreshMiniSoon(); })); } catch { }
                 });
                 t.IsBackground = true;
                 t.Start();
@@ -2362,7 +2656,7 @@ namespace Has
                 Thread t = new Thread(() =>
                 {
                     worker.SwitchMicOnce(isHead ? HeadsetState.Online : HeadsetState.Offline);
-                    try { mini.BeginInvoke(new Action(() => { UpdateMode(); RefreshMini(); })); } catch { }
+                    try { mini.BeginInvoke(new Action(() => { UpdateMode(); RefreshMini(); RefreshMiniSoon(); })); } catch { }
                 });
                 t.IsBackground = true;
                 t.Start();
@@ -2372,7 +2666,7 @@ namespace Has
                 Thread t = new Thread(() =>
                 {
                     worker.SwitchOnce(isHead ? HeadsetState.Online : HeadsetState.Offline);
-                    try { mini.BeginInvoke(new Action(() => { UpdateMode(); RefreshMini(); })); } catch { }
+                    try { mini.BeginInvoke(new Action(() => { UpdateMode(); RefreshMini(); RefreshMiniSoon(); })); } catch { }
                 });
                 t.IsBackground = true;
                 t.Start();
@@ -2392,13 +2686,30 @@ namespace Has
             };
             tray.ContextMenuStrip = BuildMenu();
 
+            // worker 在 UI 创建之前就启动了，早于此刻的状态变化都被 OnState 丢弃
+            // （form/tray 还是 null）。这里补一次，否则托盘图标可能一直停在初始的
+            // "未知"、主窗状态要等下一次变化才对。
+            try { OnState(worker.State, worker.LastDetail); } catch { }
+
+            // 监听其它实例的命令（--exit 用于部署时正常退出，避免强杀导致接收器假死）
+            // 系统默认设备被其它手段改动时（Windows 设置、其它软件），
+            // 小窗高亮和托盘提示要跟着变
+            bool watching = Audio.StartWatching(OnDefaultDeviceChanged);
+            Log(watching ? "默认设备变化监听：已注册" : "默认设备变化监听：注册失败（退化为打开小窗时刷新）");
+
+            InstanceCmd.Listen(delegate(string cmd)
+            {
+                if (cmd == "exit") { Log("收到退出命令，正常退出"); Exit(); }
+                else if (cmd == "open") { ShowForm(); }
+            });
+
             bool needConfig = cfg.HeadsetId == null || cfg.SpeakerId == null
                 || Config.FindDevice(cfg.HeadsetId, cfg.HeadsetName, devices) == null
                 || Config.FindDevice(cfg.SpeakerId, cfg.SpeakerName, devices) == null;
             if (needConfig)
             {
                 form.Show();
-                form.Activate();
+                form.ActivateWindow();
             }
             else
             {
@@ -2409,21 +2720,182 @@ namespace Has
 
         // 每次打开都重新枚举设备：接收器可能是开机后才插回的，
         // 启动时枚举的列表里没有耳机，不刷新就会「找不到耳机输出选项」
-        void ShowForm()
+        DateTime lastDefaultRefresh = DateTime.MinValue;
+
+        /// <summary>
+        /// 系统默认播放/录音设备发生变化。
+        /// 可能在任意 COM 线程回调 → 一律丢回 UI 线程；并做防抖，
+        /// 因为一次切换系统会给 console/multimedia/communications 各发一次。
+        /// </summary>
+        void OnDefaultDeviceChanged()
         {
-            try { form.RefreshDevices(); } catch { }
-            form.Show();
-            form.Activate();
+            try
+            {
+                if (form == null) return;
+                if (form.InvokeRequired) { form.BeginInvoke(new Action(OnDefaultDeviceChanged)); return; }
+
+                if ((DateTime.Now - lastDefaultRefresh).TotalMilliseconds < 120) return;
+                lastDefaultRefresh = DateTime.Now;
+
+                // 先重算"当前是不是耳机输出"，否则托盘会一直显示旧结论
+                // （用户看到"耳机在线 · 当前外放"但实际已切到耳机，就是这个）
+                worker.IsHeadsetOutput = worker.ComputeIsHeadsetOutput();
+
+                RefreshTray();
+                if (mini != null && mini.IsShown) RefreshMini();
+            }
+            catch { }
         }
 
+        readonly Queue<string> logQueue = new Queue<string>();
+        System.Windows.Forms.Timer logFlushTimer;
+
+        /// <summary>
+        /// 把日志喂给「日志」页。
+        /// worker 每 500ms 就可能写几条，直接 AppendText + ScrollToEnd 会卡 UI，
+        /// 所以先进队列、200ms 刷一次；窗口不可见时只保留最近 500 条，
+        /// 等打开窗口时一次性刷出来（用户能看到打开前的记录）。
+        /// </summary>
+        void LogToUi(string msg)
+        {
+            lock (logQueue)
+            {
+                logQueue.Enqueue(msg);
+                while (logQueue.Count > 500) logQueue.Dequeue();
+            }
+            if (logFlushTimer == null)
+            {
+                logFlushTimer = new System.Windows.Forms.Timer();
+                logFlushTimer.Interval = 200;
+                logFlushTimer.Tick += delegate { FlushLog(); };
+                logFlushTimer.Start();
+            }
+        }
+
+        void FlushLog()
+        {
+            try
+            {
+                if (form == null || !form.IsVisible) return;   // 不显示时不刷，队列继续攒
+                List<string> batch;
+                lock (logQueue)
+                {
+                    if (logQueue.Count == 0) return;
+                    batch = new List<string>(logQueue);
+                    logQueue.Clear();
+                }
+                foreach (string s2 in batch) form.AppendLog(s2);
+            }
+            catch { }
+        }
+
+        System.Windows.Forms.Timer osdTimer;
+
+        /// <summary>
+        /// 启动/续期"压制游戏加加监控"的定时器。
+        /// 游戏加加会自己把窗口重新置顶，所以不能只压一次，要在我们窗口可见期间反复压。
+        /// </summary>
+        void StartOsdGuard()
+        {
+            if (osdTimer == null)
+            {
+                osdTimer = new System.Windows.Forms.Timer();
+                osdTimer.Interval = 300;   // 700ms 时游戏加加能在间隔里重新置顶，会闪一下
+                osdTimer.Tick += delegate { TickOsdGuard(); };
+            }
+            osdTimer.Start();
+        }
+
+        void TickOsdGuard()
+        {
+            try
+            {
+                // 主窗口优先（它在最上面，压它前面那个就够了）
+                if (form != null && form.IsVisible)
+                {
+                    OsdGuard.Suppress(form.HWnd);
+                    return;
+                }
+                if (mini != null && mini.IsShown)
+                {
+                    OsdGuard.Suppress(mini.HWnd);
+                    return;
+                }
+                // 两个窗口都不在：把之前降级的恢复
+                OsdGuard.Restore();
+                if (osdTimer != null) osdTimer.Stop();
+            }
+            catch { }
+        }
+
+        /// <summary>检测开机自启是否已启用（看启动文件夹里的快捷方式）</summary>
+        void UpdateStartupStatus()
+        {
+            if (form == null) return;
+            try
+            {
+                string lnk = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.Startup),
+                    "耳机音频自动切换.lnk");
+                bool on = File.Exists(lnk);
+                form.SetStartupText("开机自启：" + (on ? "已启用" : "未启用"));
+            }
+            catch (Exception ex)
+            {
+                form.SetStartupText("开机自启：检测失败");
+                Log("自启检测异常：" + ex.Message);
+            }
+        }
+
+        void ShowForm()
+        {
+            if (form == null) return;
+            try
+            {
+                form.RefreshDevices();
+                UpdateStartupStatus();
+                form.ShowSoft();
+                // 日志页为空时先灌文件尾部（完整历史）；队列里的内容文件里都有，
+                // 灌完直接清掉，避免重复
+                if (form.LogEmpty)
+                {
+                    lock (logQueue) logQueue.Clear();
+                    form.LoadLogTail(Path.Combine(root, "switch.log"), 800);
+                }
+                FlushLog();          // 打开就出内容，不用等下一次 200ms
+                StartOsdGuard();
+            }
+            catch (Exception ex) { Log("显示主窗口异常：" + ex); }
+        }
+
+        // 照 AirFlash 的 ToggleFromTray：
+        // 已显示就隐藏；否则仅在"距上次关闭超过 240ms"时才显示。
+        // 这个守卫能挡住 NotifyIcon 双击连发两次 MouseClick 的问题
+        // （不挡的话就是"先 Show 再 Hide"，看起来像点了没反应）。
         void ToggleMini()
         {
             if (mini == null) return;
-            if (mini.Visible) { mini.Hide(); return; }
+            if (mini.IsShown) { mini.HideMini(); return; }
+            if ((DateTime.UtcNow - mini.LastDismissed).TotalMilliseconds < 240) return;
             RefreshMini();
             mini.PositionNearTray();
-            mini.Show();
-            mini.Activate();
+            mini.ShowMini();
+            StartOsdGuard();
+        }
+
+        void RefreshMiniSoon()
+        {
+            foreach (int ms in new int[] { 250, 700, 1500 })
+            {
+                var t = new System.Windows.Forms.Timer();
+                t.Interval = ms;
+                t.Tick += delegate
+                {
+                    t.Stop(); t.Dispose();
+                    try { RefreshMini(); } catch { }
+                };
+                t.Start();
+            }
         }
 
         void RefreshMini()
@@ -2433,23 +2905,47 @@ namespace Has
             HeadsetState st = worker.State;
             switch (st)
             {
-                case HeadsetState.Online: mini.SetStatus("● 耳机在线", Color.FromArgb(0x4A, 0xD3, 0x95)); break;
-                case HeadsetState.Offline: mini.SetStatus("● 耳机离线", Color.FromArgb(0x9A, 0x9A, 0xA0)); break;
-                case HeadsetState.NoDongle: mini.SetStatus("● 未检测到接收器", Color.FromArgb(0x9A, 0x9A, 0xA0)); break;
-                case HeadsetState.NotResponding: mini.SetStatus("● 接收器已插·无响应", Color.FromArgb(0xF5, 0x9E, 0x0B)); break;
-                default: mini.SetStatus("● 未知", Color.FromArgb(0x3B, 0x82, 0xF6)); break;
+                case HeadsetState.Online: mini.SetStatus("耳机在线", Color.FromArgb(0x4A, 0xD3, 0x95)); break;
+                case HeadsetState.Offline: mini.SetStatus("耳机离线", Color.FromArgb(0x9A, 0x9A, 0xA0)); break;
+                case HeadsetState.NoDongle: mini.SetStatus("未检测到接收器", Color.FromArgb(0x9A, 0x9A, 0xA0)); break;
+                case HeadsetState.NotResponding:
+                    // 按用户要求：不再单列"无响应"状态，统一显示为离线。
+                    // 具体原因（固件静默/待唤醒）仍写进日志和主窗口详情，不在这里区分。
+                    mini.SetStatus("耳机离线", Theme.Gray);
+                    break;
+                default: mini.SetStatus("未知", Color.FromArgb(0x3B, 0x82, 0xF6)); break;
             }
             // 播放输出：设备列表必须实时枚举。用启动时的 devices 会漏掉
             // 「开机后才插回」的接收器，导致这里解析不出名字、显示空白
             string def = Audio.GetDefault(0, false);
             var plays = Audio.EnumDevices(false);
-            mini.SetPlaybackOutput(NameOf(def, plays), def != null && def == cfg.HeadsetId);
+            string defName = NameOf(def, plays);
+            mini.SetPlaybackOutput(defName);
+
+            // 判定"当前默认是不是耳机"。
+            // 注意：Razer 这类耳机会暴露多个同名输出端点（Game/Chat），
+            // 只比对设备 ID 会误判成"不是耳机"，所以再用名字兜一层。
+            bool isHeadOut = def != null
+                && (def == cfg.HeadsetId
+                    || (cfg.HeadsetName != null && defName == cfg.HeadsetName));
+            if (cfg.HeadsetId == null) mini.SetPlaybackActive(0);
+            else mini.SetPlaybackActive(isHeadOut ? 1 : 2);
+
             // 麦克风输入
             var mics = Audio.EnumDevices(true);
             string defm = Audio.GetDefault(0, true);
-            mini.SetMicOutput(NameOf(defm, mics), defm != null && defm == cfg.HeadsetMicId);
+            string defmName = NameOf(defm, mics);
+            mini.SetMicOutput(defmName);
+            bool isHeadMic = defm != null
+                && (defm == cfg.HeadsetMicId
+                    || (cfg.HeadsetMicName != null && defmName == cfg.HeadsetMicName));
+            // 高亮只表示"当前默认麦克风是哪个"，和跟随开关无关——
+            // 跟随关掉时也应该看得出现在在用哪一路（用户 2026-12-11 明确要求）。
+            if (cfg.HeadsetMicId == null && cfg.HeadsetMicName == null) mini.SetMicActive(0);
+            else mini.SetMicActive(isHeadMic ? 1 : 2);
             // 当前切换模式
             mini.SetModeIndex(CurrentModeIndex());
+            mini.SetAllButtonsNeutral();
         }
 
         // 0=自动跟随 1=固定耳机 2=固定音响
@@ -2493,62 +2989,46 @@ namespace Has
             return null;
         }
 
+        /// <summary>
+        /// 托盘右键菜单：只留「打开面板 / 退出」。
+        /// 用 WinForms ContextMenuStrip 而不是 WPF ContextMenu：
+        /// WPF 菜单在"没有前台窗口"的托盘程序里拿不到鼠标捕获，点外部关不掉。
+        /// 外观由 DarkMenuRenderer 负责（真圆角用 Region 裁，文字用 TextRenderer 画）。
+        /// </summary>
         ContextMenuStrip BuildMenu()
         {
             var m = new ContextMenuStrip();
-            miStatus = new ToolStripMenuItem("状态：初始化"); miStatus.Enabled = false;
-            m.Items.Add(miStatus);
-            m.Items.Add(new ToolStripSeparator());
+            m.Renderer = new DarkMenuRenderer();
+            m.BackColor = DarkMenuColorTable.Bg;
+            m.ForeColor = DarkMenuColorTable.TextC;
+            m.ShowImageMargin = false;
+            m.ShowCheckMargin = false;
+            m.DropShadowEnabled = true;
+            m.Font = new Font("Microsoft YaHei UI", 9.75F);
+            m.Padding = new Padding(5);
+            m.MinimumSize = new Size(180, 0);
 
-            miForceHead = new ToolStripMenuItem("手动固定：耳机组");
-            miForceHead.Click += delegate { worker.Force(HeadsetState.Online); UpdateMode(); };
-            m.Items.Add(miForceHead);
+            // 真圆角：直接裁窗口区域，避免四角露出底色
+            m.Opened += delegate
+            {
+                using (var path = DarkMenuRenderer.Round(m.ClientRectangle, 10))
+                    m.Region = new Region(path);
+            };
 
-            miForceSpk = new ToolStripMenuItem("手动固定：音响组");
-            miForceSpk.Click += delegate { worker.Force(HeadsetState.Offline); UpdateMode(); };
-            m.Items.Add(miForceSpk);
-
-            miAuto = new ToolStripMenuItem("恢复自动跟随 (Ctrl+Alt+F11)");
-            miAuto.Click += delegate { worker.ResumeAuto(); UpdateMode(); };
-            m.Items.Add(miAuto);
-
-            m.Items.Add(new ToolStripSeparator());
-            var miOpen = new ToolStripMenuItem("打开主窗口"); miOpen.Click += delegate { ShowForm(); };
+            var miOpen = new ToolStripMenuItem("打开面板");
+            miOpen.Click += delegate { ShowForm(); };
             m.Items.Add(miOpen);
-            var miPick = new ToolStripMenuItem("重新选择设备"); miPick.Click += delegate { form.RefreshDevices(); ShowForm(); };
-            m.Items.Add(miPick);
-            var miUpdate = new ToolStripMenuItem("检查更新");
-            miUpdate.Click += delegate { CheckUpdate(false); };
-            m.Items.Add(miUpdate);
-            // 「重启接收器」已移除：pnputil 在这台机器上要求重启系统，
-            // CM_Reenumerate_DevNode 无论同步/异步都可能卡死提权进程，
-            // 而且这类故障本来就该拔插解决。留个只读提示项，别再误点。
-            var miTip = new ToolStripMenuItem("接收器无响应时：拔插一次即可");
-            miTip.Enabled = false;
-            m.Items.Add(miTip);
-            m.Items.Add(new ToolStripSeparator());
-            var miExit = new ToolStripMenuItem("退出"); miExit.Click += delegate { Exit(); };
-            m.Items.Add(miExit);
-            return m;
-        }
 
-        void OnHotkey(int id)
-        {
-            if (id == 1)
+            var miExit = new ToolStripMenuItem("退出");
+            miExit.Click += delegate { Exit(); };
+            m.Items.Add(miExit);
+
+            foreach (ToolStripItem it in m.Items)
             {
-                HeadsetState target = worker.Forced == HeadsetState.Online ? HeadsetState.Offline : HeadsetState.Online;
-                worker.Force(target);
-                UpdateMode();
+                var mi = it as ToolStripMenuItem;
+                if (mi != null) mi.Padding = new Padding(10, 8, 10, 8);
             }
-            else if (id == 2)
-            {
-                worker.ResumeAuto();
-                UpdateMode();
-            }
-            else if (id == -1)
-            {
-                Log("快捷键注册失败，可能已被其他程序占用");
-            }
+            return m;
         }
 
         void UpdateMode()
@@ -2615,8 +3095,11 @@ namespace Has
             return n.Replace("（未连接）", "").Replace("(未连接)", "").Trim();
         }
 
+        string lastStateDetail = "";   // 最近一次状态详情（小窗用它显示更准确的文案）
+
         void OnState(HeadsetState st, string detail)
         {
+            lastStateDetail = detail ?? "";
             if (form == null) return;   // worker 可能比 UI 先起来
             if (form.InvokeRequired) { form.BeginInvoke(new Action(() => OnState(st, detail))); return; }
             form.SetState(st, detail);
@@ -2669,7 +3152,6 @@ namespace Has
             string state = TextFor(worker.State);
             string where = worker.IsHeadsetOutput ? "耳机" : "外放";
             tray.Text = Shorten(state + " · 当前" + where, 63);
-            miStatus.Text = "状态：" + state + " · 当前" + where;
         }
 
         static string Shorten(string s, int max)
@@ -2682,6 +3164,7 @@ namespace Has
         {
             string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " [INFO] " + msg;
             AppendLog(root, line + "\r\n");
+            LogToUi(msg);
             if (form == null) return;   // worker 可能比 UI 先起来
             if (form.InvokeRequired) { form.BeginInvoke(new Action(() => form.SetAction(msg))); return; }
             form.SetAction(msg);
@@ -2738,7 +3221,7 @@ namespace Has
                 case HeadsetState.Online: return "耳机在线";
                 case HeadsetState.Offline: return "耳机离线";
                 case HeadsetState.NoDongle: return "未检测到接收器";
-                case HeadsetState.NotResponding: return "接收器已插但无响应";
+                case HeadsetState.NotResponding: return "耳机离线（接收器无回包）";
                 default: return "状态未知";
             }
         }
@@ -2763,7 +3246,7 @@ namespace Has
                 case HeadsetState.Online: return Theme.Green;
                 case HeadsetState.Offline: return Theme.Gray;
                 case HeadsetState.NoDongle: return Theme.Gray;
-                case HeadsetState.NotResponding: return Theme.Orange;
+                case HeadsetState.NotResponding: return Theme.Gray;
                 default: return Theme.Blue;
             }
         }
@@ -2844,19 +3327,73 @@ namespace Has
             }
         }
 
+        int exiting = 0;
+
         void Exit()
         {
+            // 幂等：托盘"退出"和 --exit 命令可能同时到达，
+            // 重复执行会把排空流程走两遍，很容易踩到挂起读
+            if (System.Threading.Interlocked.Exchange(ref exiting, 1) == 1) return;
+
             // 先暂停再停轮询：让线程尽快跳出查询，避免 Join 超时后被强制结束
             // （强制结束会取消挂起的读，接收器会假死）
-            worker.Paused = true;
+            // 不要先设 Paused=true：那会让 worker 卡在循环里 sleep+continue，
+            // 永远走不到退出前的 HID 排空（实测就是这样挂住的）
+            Log("[退出] 1/6 通知 worker 停止");
             worker.Running = false;
-            form.Hide();
-            try { if (workerThread != null) workerThread.Join(10000); } catch { }
-            tray.Visible = false;
-            form.allowClose = true;
-            form.Close();
-            tray.Dispose();
-            Application.ExitThread();
+            worker.Paused = false;
+            Log("[退出] 2/6 隐藏小窗");
+            try { if (mini != null) mini.Hide(); } catch { }
+            Log("[退出] 3/6 等待 worker 线程（含 HID 排空）");
+            try { if (workerThread != null) { bool ok = workerThread.Join(10000); Log("[退出] worker Join 结果=" + ok); } } catch (Exception ex) { Log("[退出] Join 异常: " + ex.Message); }
+            Log("[退出] 4/6 处理托盘");
+            if (tray != null) { tray.Visible = false; }
+            try { if (form != null) { form.allowClose = true; form.Hide(); } } catch { }
+            Log("[退出] 5/6 关闭 WPF");
+            try { if (tray != null) tray.Dispose(); } catch { }
+            try { HeadsetUi.WpfHost.Shutdown(); } catch (Exception ex) { Log("[退出] WPF 关闭异常: " + ex.Message); }
+            Log("[退出] 6/6 ExitThread");
+            // App 是 ApplicationContext：正确做法是调 ExitThreadCore，
+            // 它会触发 ThreadExit 事件并结束 WinForms 消息循环。
+            // 只调 Application.ExitThread 在某些情况下循环不会真正退出
+            try { ExitThreadCore(); } catch (Exception ex) { Log("[退出] ExitThreadCore 异常: " + ex.Message); }
+            try { Application.ExitThread(); } catch { }
+            Log("[退出] 流程结束，等待进程自然退出");
+            // 兜底：正常情况下线程都结束后进程会自己退。
+            // 若还活着，说明消息循环被什么东西卡住了。
+            //
+            // ⚠ 这里不能"睡固定秒数就硬退"：worker 的 HID 排空最长要 10 秒，
+            // 而实测多次出现 `worker Join 结果=False`（10 秒时还没排空完）。
+            // 固定 12 秒硬退很可能正好踩在排空过程中，取消挂起读 → 接收器假死。
+            // 所以必须先确认 worker 真的结束了，才允许强制结束进程。
+            var wd = new Thread(delegate()
+            {
+                try
+                {
+                    int waited = 0;
+                    while (workerThread != null && workerThread.IsAlive && waited < 60000)
+                    {
+                        Thread.Sleep(250);
+                        waited += 250;
+                    }
+                    if (workerThread != null && workerThread.IsAlive)
+                    {
+                        // 排空始终没结束：宁可留着进程让用户手动处理，也不冒取消挂起读的风险
+                        Log("[退出] worker 未在 60 秒内结束，放弃强制退出（避免打断 HID 排空）");
+                        return;
+                    }
+                    Thread.Sleep(3000);   // 给主线程最后一点收尾时间
+                    Log("[退出] worker 已结束但进程未退，强制结束进程");
+                    Environment.Exit(0);
+                }
+                catch { }
+            });
+            wd.IsBackground = true;
+            wd.Name = "ExitWatchdog";
+            wd.Start();
+            // 注意：这里不能 Environment.Exit 硬退 —— 排空 HID 需要时间，
+            // 提前退出会取消挂起的读，接收器就假死了（实测踩过）。
+            // 正常路径：worker 线程自己结束，进程自然退出
         }
 
         // ===== 自动更新 =====
@@ -3005,11 +3542,72 @@ namespace Has
     // MAJOR 架构级变更 / MINOR 新增功能 / PATCH 修 bug
     public static class AppInfo
     {
-        public const string Version = "1.3.9";
+        public const string Version = "1.3.25";
         public const string BuildDate = "2026-12-08";
+
+        /// <summary>
+        /// 程序所在目录（App 启动时赋值）。
+        /// 给 WpfUi 等拿不到 App 字段的地方用，例如"打开日志文件"需要绝对路径。
+        /// </summary>
+        public static string Root;
     }
 
-    public static class Entry
+    /// <summary>
+    /// 实例间命令通道（命名管道）。
+    /// 用途：新实例带 --exit 启动时通知已运行实例正常退出，
+    /// 这样部署脚本能安全替换 exe 而不用强杀（强杀会让接收器假死）。
+    /// </summary>
+    static class InstanceCmd
+    {
+        const string PIPE = "HeadsetAudioSwitch.Cmd";
+
+        public static bool Send(string cmd)
+        {
+            try
+            {
+                using (var pipe = new System.IO.Pipes.NamedPipeClientStream(".", PIPE, System.IO.Pipes.PipeDirection.Out))
+                {
+                    pipe.Connect(2000);
+                    using (var w = new System.IO.StreamWriter(pipe))
+                    {
+                        w.WriteLine(cmd);
+                        w.Flush();
+                    }
+                    return true;
+                }
+            }
+            catch { return false; }
+        }
+
+        public static void Listen(Action<string> onCommand)
+        {
+            var t = new Thread(delegate()
+            {
+                while (true)
+                {
+                    try
+                    {
+                        using (var pipe = new System.IO.Pipes.NamedPipeServerStream(PIPE, System.IO.Pipes.PipeDirection.In))
+                        {
+                            pipe.WaitForConnection();
+                            using (var r = new System.IO.StreamReader(pipe))
+                            {
+                                string cmd = r.ReadLine();
+                                if (!string.IsNullOrEmpty(cmd) && onCommand != null)
+                                    onCommand(cmd.Trim().ToLowerInvariant());
+                            }
+                        }
+                    }
+                    catch { Thread.Sleep(1000); }
+                }
+            });
+            t.IsBackground = true;
+            t.Name = "InstanceCmd";
+            t.Start();
+        }
+    }
+
+class Entry
     {
         public static string Root;
 
@@ -3027,7 +3625,14 @@ namespace Has
             singleInstance = new Mutex(true, "Local\\HeadsetAudioSwitch.SingleInstance", out created);
             if (!created)
             {
-                // 已有实例：把它的窗口叫到前台，然后退出
+                // 已有实例在跑：支持用命令行通知它退出或打开界面
+                if (args != null && args.Length > 0)
+                {
+                    string cmd = (args[0] ?? "").Trim().ToLowerInvariant();
+                    if (cmd == "--exit" || cmd == "/exit") { InstanceCmd.Send("exit"); return; }
+                    if (cmd == "--open" || cmd == "/open") { InstanceCmd.Send("open"); return; }
+                }
+                // 默认行为：把窗口叫到前台，然后退出
                 IntPtr hwnd = FindWindow(null, "耳机音频自动切换");
                 if (hwnd != IntPtr.Zero)
                 {
@@ -3086,5 +3691,301 @@ namespace Has
             catch { }
         }
     }
-}
 
+
+
+    /// <summary>托盘菜单深色配色（与主界面/小窗同一套色值）</summary>
+    class DarkMenuColorTable : ProfessionalColorTable
+    {
+        static Color C(int r, int g, int b) { return Color.FromArgb(r, g, b); }
+        public static readonly Color Bg      = C(0x1A, 0x1D, 0x24);
+        public static readonly Color Hover   = C(0x2E, 0x34, 0x40);
+        public static readonly Color Accent  = C(0x4A, 0x7B, 0xF7);
+        public static readonly Color BorderC = C(0x34, 0x3A, 0x48);
+        public static readonly Color TextC   = C(0xE6, 0xEA, 0xF2);
+        public static readonly Color DimC    = C(0x8A, 0x93, 0xA6);
+
+        public override Color ToolStripDropDownBackground { get { return Bg; } }
+        public override Color ImageMarginGradientBegin   { get { return Bg; } }
+        public override Color ImageMarginGradientMiddle  { get { return Bg; } }
+        public override Color ImageMarginGradientEnd     { get { return Bg; } }
+        public override Color MenuItemSelected            { get { return Hover; } }
+        public override Color MenuItemSelectedGradientBegin { get { return Hover; } }
+        public override Color MenuItemSelectedGradientEnd   { get { return Hover; } }
+        public override Color MenuItemPressedGradientBegin  { get { return Hover; } }
+        public override Color MenuItemPressedGradientEnd    { get { return Hover; } }
+        public override Color MenuItemBorder              { get { return Hover; } }
+        public override Color MenuBorder                  { get { return BorderC; } }
+        public override Color SeparatorDark               { get { return BorderC; } }
+        public override Color SeparatorLight              { get { return BorderC; } }
+    }
+
+    /// <summary>
+    /// 托盘菜单渲染器：圆角底色 + 圆角悬停 + 文字垂直居中。
+    /// 文字用 TextRenderer（GDI，和系统菜单同引擎）而不是 Graphics.DrawString，
+    /// 前者基线与 WinForms 的度量一致，不会显得偏上。
+    /// </summary>
+    class DarkMenuRenderer : ToolStripProfessionalRenderer
+    {
+        public DarkMenuRenderer() : base(new DarkMenuColorTable()) { RoundedEdges = false; }
+
+        public static GraphicsPath Round(Rectangle r, int radius)
+        {
+            var path = new GraphicsPath();
+            if (r.Width < radius * 2 || r.Height < radius * 2) { path.AddRectangle(r); return path; }
+            int d = radius * 2;
+            path.AddArc(r.X, r.Y, d, d, 180, 90);
+            path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+
+        protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var path = Round(e.ToolStrip.ClientRectangle, 10))
+            using (var b = new SolidBrush(DarkMenuColorTable.Bg))
+                g.FillPath(b, path);
+        }
+
+        protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            var r = e.ToolStrip.ClientRectangle;
+            r.Width -= 1; r.Height -= 1;
+            using (var path = Round(r, 10))
+            using (var p = new Pen(DarkMenuColorTable.BorderC))
+                g.DrawPath(p, path);
+        }
+
+        protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+        {
+            var item = e.Item;
+            if (!item.Selected || !item.Enabled) return;
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            var r = new Rectangle(4, 2, item.Width - 8, item.Height - 4);
+            using (var path = Round(r, 6))
+            using (var b = new SolidBrush(DarkMenuColorTable.Hover))
+                g.FillPath(b, path);
+            using (var ab = new SolidBrush(DarkMenuColorTable.Accent))
+                g.FillRectangle(ab, new Rectangle(r.Left + 3, r.Top + 6, 3, r.Height - 12));
+        }
+
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+        {
+            var g = e.Graphics;
+            var r = e.Item.ContentRectangle;
+            var textRect = new Rectangle(r.Left + 10, r.Top, Math.Max(0, r.Width - 18), r.Height);
+            var color = e.Item.Enabled ? DarkMenuColorTable.TextC : DarkMenuColorTable.DimC;
+            TextRenderer.DrawText(g, e.Text, e.Item.Font, textRect, color,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix |
+                TextFormatFlags.EndEllipsis);
+        }
+
+        protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+        {
+            var g = e.Graphics;
+            int y = e.Item.Height / 2;
+            using (var p = new Pen(DarkMenuColorTable.BorderC))
+                g.DrawLine(p, e.Item.ContentRectangle.Left + 3, y,
+                    e.Item.ContentRectangle.Right - 3, y);
+        }
+    }
+
+    /// <summary>
+    /// 游戏加加监控悬浮窗压制。
+    ///
+    /// 游戏加加的"监控"是顶层置顶（WS_EX_TOPMOST）窗口，会盖在我们的小窗/主窗上面，
+    /// 而 Windows 没有"在自己窗口上挖洞"的机制，只能让它让位。
+    ///
+    /// 做法：我们窗口出现时，把**属于游戏加加进程、当前置顶、且与我们窗口有重叠**的
+    /// 窗口降一级（HWND_NOTOPMOST）。不隐藏、不改它的配置、不动它的内容，
+    /// 只是不再压在我们上面；我们窗口关闭时恢复原来置顶。
+    /// 游戏加加若自己又抢回去，靠外层定时器周期性再压一次。
+    /// </summary>
+    static class OsdGuard
+    {
+        delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern int GetWindowLong(IntPtr hWnd, int index);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool IsWindowVisible(IntPtr hWnd);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool GetWindowRect(IntPtr hWnd, out RECT r);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool IsWindow(IntPtr hWnd);
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        struct RECT { public int Left, Top, Right, Bottom; }
+
+        const int GWL_EXSTYLE = -20;
+        const int WS_EX_TOPMOST = 0x00000008;
+        static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
+        const uint SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOACTIVATE = 0x0010;
+
+        // 被我们降级的窗口 + 它原来的矩形。
+        // 记录矩形的原因：游戏加加检测到"自己不是置顶"时会走一次自动吸附，
+        // 位置会被它自己改掉（用户就得进游戏加加点"恢复默认位置"）。
+        // 我们关窗时连位置一起还原，避免这个副作用。
+        class Demoted
+        {
+            public IntPtr Hwnd;
+            public RECT Rect;
+            public DateTime At;      // 降级时刻：只在这之后的很短时间内纠正位移
+        }
+        static readonly List<Demoted> _demoted = new List<Demoted>();
+        // 缓存游戏加加的顶层窗口句柄：EnumWindows 全量枚举比较重，
+        // 缩短检查间隔后不能每轮都做，所以 5 秒刷新一次列表，中间只查这些句柄。
+        static readonly List<IntPtr> _known = new List<IntPtr>();
+        static DateTime _knownAt = DateTime.MinValue;
+        static HashSet<int> _pids = new HashSet<int>();
+        static DateTime _pidsAt = DateTime.MinValue;
+
+        static bool IsTargetProcess(string name)
+        {
+            // 游戏加加会跑多个实例（GamePP / GPPPlatform / GameManagerService3），
+            // 监控悬浮窗不一定在主进程里，所以按前缀统一匹配
+            return name.StartsWith("GamePP", StringComparison.OrdinalIgnoreCase)
+                || name.StartsWith("GPPPlatform", StringComparison.OrdinalIgnoreCase)
+                || name.StartsWith("GameManager", StringComparison.OrdinalIgnoreCase);
+        }
+
+        static void RefreshPids()
+        {
+            if ((DateTime.Now - _pidsAt).TotalSeconds < 5) return;   // 进程列表不便宜，5 秒刷一次
+            _pidsAt = DateTime.Now;
+            var set = new HashSet<int>();
+            try
+            {
+                foreach (System.Diagnostics.Process p in System.Diagnostics.Process.GetProcesses())
+                {
+                    try { if (IsTargetProcess(p.ProcessName)) set.Add(p.Id); }
+                    catch { }
+                }
+            }
+            catch { }
+            _pids = set;
+        }
+
+        /// <summary>把压在 myHwnd 上的游戏加加置顶窗口降级。返回处理了多少个。</summary>
+        public static int Suppress(IntPtr myHwnd)
+        {
+            if (myHwnd == IntPtr.Zero) return 0;
+            RefreshPids();
+            if (_pids.Count == 0) return 0;
+
+            RECT my;
+            if (!GetWindowRect(myHwnd, out my)) return 0;
+
+            // 每 2 秒重建一次"游戏加加窗口"清单（窗口会重建，句柄会变）
+            if ((DateTime.Now - _knownAt).TotalSeconds > 2 || _known.Count == 0)
+            {
+                _knownAt = DateTime.Now;
+                _known.Clear();
+                try
+                {
+                    EnumWindows(delegate(IntPtr h, IntPtr l)
+                    {
+                        try
+                        {
+                            uint pid;
+                            GetWindowThreadProcessId(h, out pid);
+                            if (_pids.Contains((int)pid)) _known.Add(h);
+                        }
+                        catch { }
+                        return true;
+                    }, IntPtr.Zero);
+                }
+                catch { }
+            }
+
+            // 每轮只检查缓存里的句柄：可见 + 置顶 + 与我们重叠
+            var hits = new List<IntPtr>();
+            foreach (IntPtr h in _known)
+            {
+                try
+                {
+                    if (!IsWindow(h)) continue;
+                    if (!IsWindowVisible(h)) continue;
+                    if ((GetWindowLong(h, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) continue;
+
+                    RECT r;
+                    if (!GetWindowRect(h, out r)) continue;
+                    // 只处理真正与我们窗口重叠的（其它区域的监控保持原样）
+                    bool overlap = r.Left < my.Right && r.Right > my.Left
+                                && r.Top < my.Bottom && r.Bottom > my.Top;
+                    if (!overlap) continue;
+                    hits.Add(h);
+                }
+                catch { }
+            }
+
+            // 先处理"已被降级过"的窗口：游戏加加检测到不是置顶会走一次自动吸附，
+            // 位置会被它自己改掉。只在降级后 5 秒内纠正，之后的位置变化一律不管
+            // （避免把游戏内合理移动、用户手动拖动拉回旧位置）。
+            foreach (Demoted d in _demoted)
+            {
+                try
+                {
+                    if (!IsWindow(d.Hwnd)) continue;
+                    if ((DateTime.Now - d.At).TotalSeconds > 5) continue;
+                    RECT now;
+                    if (!GetWindowRect(d.Hwnd, out now)) continue;
+                    bool moved = now.Left != d.Rect.Left || now.Top != d.Rect.Top
+                              || (now.Right - now.Left) != (d.Rect.Right - d.Rect.Left)
+                              || (now.Bottom - now.Top) != (d.Rect.Bottom - d.Rect.Top);
+                    if (!moved) continue;
+                    SetWindowPos(d.Hwnd, HWND_NOTOPMOST,
+                        d.Rect.Left, d.Rect.Top,
+                        d.Rect.Right - d.Rect.Left, d.Rect.Bottom - d.Rect.Top,
+                        SWP_NOACTIVATE);
+                }
+                catch { }
+            }
+
+            foreach (IntPtr h in hits)
+            {
+                RECT before;
+                bool hasRect = GetWindowRect(h, out before);
+                if (SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
+                {
+                    bool known = false;
+                    foreach (var d in _demoted) if (d.Hwnd == h) { known = true; break; }
+                    if (!known && hasRect)
+                        _demoted.Add(new Demoted { Hwnd = h, Rect = before, At = DateTime.Now });
+                }
+            }
+            return hits.Count;
+        }
+
+        /// <summary>恢复被降级的窗口置顶状态（位置在上面已就地纠正，这里不动）</summary>
+        public static void Restore()
+        {
+            foreach (Demoted d in _demoted)
+            {
+                try
+                {
+                    if (!IsWindow(d.Hwnd)) continue;
+                    SetWindowPos(d.Hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+                catch { }
+            }
+            _demoted.Clear();
+        }
+    }
+}
