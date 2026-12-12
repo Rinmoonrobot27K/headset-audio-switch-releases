@@ -1844,6 +1844,8 @@ namespace HeadsetUi
             _txtLog.Background = new WM.SolidColorBrush(Theme.Bg);
             _txtLog.BorderThickness = new W.Thickness(0);
             _txtLog.VerticalScrollBarVisibility = WC.ScrollBarVisibility.Auto;
+            // TextBox 内部的 ScrollViewer 会继承这里的资源，滚动条同样用细蓝样式
+            _txtLog.Resources.Add(typeof(WC.Primitives.ScrollBar), SlimScroll.Style());
             _txtLog.TextWrapping = W.TextWrapping.NoWrap;
             _txtLog.Padding = new W.Thickness(10);
             WC.Grid.SetRow(_txtLog, 0);

@@ -1,7 +1,7 @@
 {
-  "version": "1.3.31",
+  "version": "1.3.32",
   "exe_url": "https://raw.githubusercontent.com/Rinmoonrobot27K/headset-audio-switch-releases/main/HeadsetAudioSwitch.exe",
-  "notes": "滚动条细化为 3px 淡蓝；含本次界面调整（确认/取消/应用三按钮、导航重排、关于页收敛、开机自启应用后生效）",
-  "date": "2026-12-12 19:39",
+  "notes": "日志页滚动条统一为细蓝样式（3px，与其它页面一致）",
+  "date": "2026-12-12 20:21",
   "size": 147968
 }
