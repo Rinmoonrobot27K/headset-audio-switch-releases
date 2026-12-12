@@ -2685,6 +2685,8 @@ namespace Has
                 if (e.Button == MouseButtons.Left) ToggleMini();
             };
             tray.ContextMenuStrip = BuildMenu();
+            // 崩溃兜底用托盘气泡提示，比系统对话框友好
+            Entry.Notify = delegate(string m) { try { Balloon(m); } catch { } };
 
             // worker 在 UI 创建之前就启动了，早于此刻的状态变化都被 OnState 丢弃
             // （form/tray 还是 null）。这里补一次，否则托盘图标可能一直停在初始的
@@ -3660,7 +3662,7 @@ namespace Has
     // MAJOR 架构级变更 / MINOR 新增功能 / PATCH 修 bug
     public static class AppInfo
     {
-        public const string Version = "1.3.32";
+        public const string Version = "1.3.33";
         public const string BuildDate = "2026-12-08";
 
         /// <summary>
@@ -3774,17 +3776,22 @@ class Entry
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
                 Application.ThreadException += delegate(object s, ThreadExceptionEventArgs e)
                 {
+                    // UI 线程异常：不致命，记下来 + 气泡提示，程序继续跑
                     TryLog(root, "UI异常：" + e.Exception);
+                    WriteCrash(root, "WinForms UI 线程", e.Exception, true);
                 };
                 AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e)
                 {
+                    // 未捕获异常必然带走进程，先把现场留下
                     TryLog(root, "致命异常：" + e.ExceptionObject);
+                    WriteCrash(root, "AppDomain 未处理", e.ExceptionObject as Exception, true);
                 };
                 Application.Run(new App(root));
             }
             catch (Exception ex)
             {
                 TryLog(root, "启动/运行异常：" + ex);
+                WriteCrash(root, "启动流程", ex, true);
             }
             finally
             {
@@ -3805,6 +3812,71 @@ class Entry
                 }
                 catch { }
                 File.AppendAllText(path, line, Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        // ---- 崩溃兜底 ----
+        // 托盘存在时由 App 赋值，用于崩溃时弹气泡（比系统对话框友好）
+        public static Action<string> Notify;
+        static int crashNoticeShown = 0;
+
+        /// <summary>
+        /// 记录崩溃到独立的 crash.log。
+        /// 不写 switch.log 的原因：那个文件会被轮转删除，崩溃信息可能正好丢掉。
+        /// crash.log 只保留后半段，避免无限增长。
+        /// </summary>
+        public static void WriteCrash(string root, string source, Exception ex, bool notice)
+        {
+            string text = "(无异常对象)";
+            try
+            {
+                if (ex != null)
+                    text = ex.GetType().FullName + ": " + ex.Message + "\r\n" + ex.StackTrace;
+            }
+            catch { }
+
+            try
+            {
+                string dir = string.IsNullOrEmpty(root) ? AppDomain.CurrentDomain.BaseDirectory : root;
+                string path = Path.Combine(dir, "crash.log");
+                var sb = new StringBuilder();
+                sb.AppendLine("========================================");
+                sb.AppendLine(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "  [" + source + "]");
+                sb.AppendLine("版本 " + AppInfo.Version + " / " + Environment.OSVersion);
+                sb.AppendLine(text);
+                sb.AppendLine();
+
+                try
+                {
+                    if (File.Exists(path) && new FileInfo(path).Length > 512 * 1024)
+                    {
+                        string old = File.ReadAllText(path, Encoding.UTF8);
+                        File.WriteAllText(path, old.Substring(old.Length / 2), Encoding.UTF8);
+                    }
+                }
+                catch { }
+                File.AppendAllText(path, sb.ToString(), Encoding.UTF8);
+            }
+            catch { }
+
+            // 用户可见提示：只提示一次，避免异常风暴刷屏
+            if (!notice) return;
+            if (System.Threading.Interlocked.Exchange(ref crashNoticeShown, 1) == 1) return;
+            try
+            {
+                if (Notify != null)
+                {
+                    Notify("程序遇到问题，详情已写入 crash.log");
+                    return;
+                }
+            }
+            catch { }
+            try
+            {
+                MessageBox.Show(
+                    "程序遇到一个问题，已记录到程序目录下的 crash.log。\n\n" + text,
+                    "耳机音频自动切换", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             catch { }
         }

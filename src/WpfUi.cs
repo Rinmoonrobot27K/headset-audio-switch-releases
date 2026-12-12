@@ -42,6 +42,16 @@ namespace HeadsetUi
                 if (_app != null) return;
                 _app = new W.Application();
                 _app.ShutdownMode = W.ShutdownMode.OnExplicitShutdown;
+
+                // WPF 线程上的未处理异常：记到 crash.log 并标记已处理，
+                // 否则整个 UI 线程会直接终止（比如某个控件模板解析失败）。
+                _app.DispatcherUnhandledException += delegate(object s,
+                    System.Windows.Threading.DispatcherUnhandledExceptionEventArgs e)
+                {
+                    Has.Entry.WriteCrash(Has.AppInfo.Root, "WPF UI 线程", e.Exception, true);
+                    e.Handled = true;
+                };
+
                 // 不启动任何消息泵：WPF 控件在主线程创建后，
                 // Show() 会注册到 WinForms 的消息循环上，不需要额外驱动。
                 // （试过 Timer+PushFrame，会阻塞主线程导致托盘菜单点不动）

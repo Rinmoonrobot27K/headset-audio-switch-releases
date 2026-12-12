@@ -8,6 +8,24 @@
 
 ---
 
+## v1.3.33 — 2026-12-12
+
+### 新增
+- **全局异常兜底**：程序遇到未处理异常时不再静默退出。
+  - `AppDomain.UnhandledException`（致命）、`Application.ThreadException`（WinForms UI）、
+    `DispatcherUnhandledException`（WPF UI）、启动流程 try/catch 全部接管
+  - 写入**独立的 `crash.log`**（含时间、来源、版本、系统、完整堆栈）；
+    不写 `switch.log` 是因为那个文件会被轮转删除，崩溃信息可能正好丢掉
+  - `crash.log` 超过 512KB 时只保留后半段，避免无限增长
+  - 用户可见提示：有托盘时弹气泡，启动期无托盘时弹系统对话框；只提示一次，避免异常风暴刷屏
+  - WPF UI 线程异常标记为已处理，避免整个界面线程直接终止
+
+### 测试
+- 新增 `src/tools/test-crash.ps1`：正常异常 / null 异常 / 连续 20 次写入 / 超 512KB 轮转，
+  共 8 项断言全部通过（用反射调用，不弹窗、不触发真实崩溃）
+
+---
+
 ## v1.3.32 — 2026-12-12
 
 ### 优化
