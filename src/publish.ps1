@@ -51,13 +51,22 @@ else {
     Pop-Location
 }
 
+# 新克隆的仓库没有身份配置，commit 会直接失败（"unable to auto-detect email"）。
+# 只在本仓库设置，不动全局配置。
+Push-Location $RepoDir
+git config user.name 'Kingsley'
+git config user.email 'rinmoonrobot27k@users.noreply.github.com'
+Pop-Location
+
 # 1) 预编译程序：用纯 ASCII 文件名，方便直接链接下载
 Copy-Item $exeSrc (Join-Path $RepoDir 'HeadsetAudioSwitch.exe') -Force
 
 # 2) 源码与脚本（tools 探针属于开发期工具，不随发布走）
 $srcFiles = @(
     'HeadsetAudioSwitch.cs',
-    'build.ps1', 'deploy.ps1', 'install.ps1', 'uninstall.ps1',
+    'WpfUi.cs',
+    'app.manifest',
+    'build.ps1', 'deploy.ps1', 'install.ps1', 'uninstall.ps1', 'publish.ps1',
     'start.cmd', 'stop.cmd', 'stop.ps1'
 )
 $dstSrc = Join-Path $RepoDir 'src'
@@ -95,7 +104,14 @@ try {
         return
     }
     git -c core.quotepath=false commit -q -m "发布 v$version"
-    git push origin main
+    # 有 GITHUB_TOKEN 就走带 token 的地址推送，否则用默认凭据（可能弹窗）
+    if ($env:GITHUB_TOKEN) {
+        $pushUrl = 'https://x-access-token:' + $env:GITHUB_TOKEN + '@github.com/Rinmoonrobot27K/headset-audio-switch-releases.git'
+        git push $pushUrl main
+    }
+    else {
+        git push origin main
+    }
     Write-Host ""
     Write-Host "=== 已发布 v$version ===" -ForegroundColor Green
     Write-Host "  程序下载: https://github.com/Rinmoonrobot27K/headset-audio-switch-releases/raw/main/HeadsetAudioSwitch.exe"
