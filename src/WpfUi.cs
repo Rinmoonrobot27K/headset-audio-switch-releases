@@ -134,6 +134,22 @@ namespace HeadsetUi
     /// </summary>
     public class WpfCompatWindow : W.Window
     {
+        /// <summary>
+        /// 在 Closing 里必须延迟隐藏：窗口此时处于"正在关闭"状态，
+        /// 同步改 Visibility 会抛 InvalidOperationException，之后再也 Show 不出来。
+        /// </summary>
+        protected void HideLater()
+        {
+            try
+            {
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    try { Hide(); } catch { }
+                }), System.Windows.Threading.DispatcherPriority.Background);
+            }
+            catch { try { Hide(); } catch { } }
+        }
+
         public bool InvokeRequired
         {
             get { return !Dispatcher.CheckAccess(); }
@@ -731,7 +747,7 @@ namespace HeadsetUi
             Closing += delegate(object sender, System.ComponentModel.CancelEventArgs e)
             {
                 e.Cancel = true;
-                Hide();
+                HideLater();
             };
 
             var root = new WC.StackPanel();
@@ -1361,7 +1377,7 @@ namespace HeadsetUi
             Closing += delegate(object sender, System.ComponentModel.CancelEventArgs e)
             {
                 // 由「确认 / 取消」按钮发起的关闭：已处理过保存或丢弃，不再追问
-                if (e_AllowClose) { e.Cancel = true; Hide(); return; }
+                if (e_AllowClose) { e.Cancel = true; HideLater(); return; }
 
                 // 有未保存改动时先问，和旧 MainForm 的行为保持一致。
                 // （之前这里直接 Hide，改了下拉框关窗就静默丢失）
@@ -1386,7 +1402,7 @@ namespace HeadsetUi
                     }
                 }
                 e.Cancel = true;
-                Hide();
+                HideLater();
             };
 
             var shell = new WC.Border();
@@ -2245,6 +2261,7 @@ namespace HeadsetUi
         }
 
         bool e_AllowClose;
+
 
         /// <summary>
         /// 在窗口内显示检查更新/下载的进度。

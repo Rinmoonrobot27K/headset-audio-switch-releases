@@ -1,7 +1,7 @@
 {
-  "version": "1.3.39",
+  "version": "1.3.40",
   "exe_url": "https://raw.githubusercontent.com/Rinmoonrobot27K/headset-audio-switch-releases/main/HeadsetAudioSwitch.exe",
-  "notes": "移除轮询间隔设置；修复切换失败不重试、休眠唤醒误判耳机关机、--open 点了没反应；config.ini 可见 block_inject 开关",
-  "date": "2026-12-13 00:49",
+  "notes": "修复关闭窗口后无法再次打开的严重问题（Closing 里同步 Hide 导致窗口进入已关闭状态）",
+  "date": "2026-12-13 00:54",
   "size": 156672
 }

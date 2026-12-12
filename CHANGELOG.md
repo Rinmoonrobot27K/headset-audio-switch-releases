@@ -8,6 +8,18 @@
 
 ---
 
+## v1.3.40 — 2026-12-13
+
+### 修复
+- **关闭窗口后再也打不开**（严重）：`Closing` 里同步调用 `Hide()` 时，窗口正处于
+  「正在关闭」状态，WPF 抛 `InvalidOperationException: 关闭 Window 之后，无法设置 Visibility`，
+  窗口随后进入已关闭状态，之后点托盘只弹一次异常、界面再也不出现。
+  → 改为 `e.Cancel = true` 之后用 `Dispatcher.BeginInvoke` 延迟隐藏；
+  该方法上移到 `WpfCompatWindow`，小窗（原本也有同样写法）一并生效。
+  实测：打开 → 关闭 → 再次打开，窗口正常复用。
+
+---
+
 ## v1.3.39 — 2026-12-13
 
 ### 移除
