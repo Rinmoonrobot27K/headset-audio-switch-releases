@@ -2606,16 +2606,6 @@ namespace Has
             HeadsetUi.WpfHost.Init();
             form = new HeadsetUi.WpfMain();
             form.OnSave = delegate { if (SaveFromForm()) form.MarkClean(); };
-            // 开机自启开关：立即生效，不参与「保存并应用」
-            form.OnStartupChanged = delegate(bool enable)
-            {
-                if (!ApplyStartup(enable))
-                {
-                    // 失败就把开关拨回真实状态，别让界面说谎
-                    form.SetStartupOption(File.Exists(StartupLnk()));
-                    Balloon(enable ? "开启开机自启失败，请检查权限" : "关闭开机自启失败");
-                }
-            };
             // 关闭窗口时用户选「否」→ 把控件恢复成磁盘上生效的配置
             form.ReloadConfig = delegate
             {
@@ -3125,6 +3115,15 @@ namespace Has
             cfg.SyncOnStart = form.SyncOnStart;
             cfg.MicGuard = form.MicGuardEnabled;
             cfg.Roles = form.Roles;
+            // 开机自启和所有设置一样，点「应用/确认」才写入启动文件夹。
+            // 失败不影响配置保存，只提示一句。
+            try
+            {
+                if (!ApplyStartup(form.StartupEnabled))
+                    Balloon(form.StartupEnabled ? "开启开机自启失败，请检查权限" : "关闭开机自启失败");
+            }
+            catch (Exception ex) { Log("处理开机自启异常：" + ex.Message); }
+
             cfg.Fingerprint = Config.CalcFingerprint(Audio.EnumDevices(false));
             cfg.Save();
 
@@ -3661,7 +3660,7 @@ namespace Has
     // MAJOR 架构级变更 / MINOR 新增功能 / PATCH 修 bug
     public static class AppInfo
     {
-        public const string Version = "1.3.27";
+        public const string Version = "1.3.30";
         public const string BuildDate = "2026-12-08";
 
         /// <summary>

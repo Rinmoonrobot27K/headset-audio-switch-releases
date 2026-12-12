@@ -452,6 +452,53 @@ namespace HeadsetUi
 
 
     /// <summary>
+    /// 细滚动条样式：只有一根 6px 的圆角竖线，没有箭头按钮和轨道底色。
+    /// 系统默认滚动条（带三角箭头、灰槽）放在深色界面里非常突兀。
+    /// </summary>
+    public static class SlimScroll
+    {
+        static W.Style _style;
+
+        public static W.Style Style()
+        {
+            if (_style != null) return _style;
+            string xaml =
+                "<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'" +
+                       " xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='ScrollBar'>" +
+                  "<Setter Property='Width' Value='6'/>" +
+                  "<Setter Property='MinWidth' Value='6'/>" +
+                  "<Setter Property='Background' Value='Transparent'/>" +
+                  "<Setter Property='Template'><Setter.Value>" +
+                    "<ControlTemplate TargetType='ScrollBar'>" +
+                      "<Grid Background='Transparent' Margin='0,2,0,2'>" +
+                        "<Track x:Name='PART_Track' IsDirectionReversed='True' Focusable='False'>" +
+                          "<Track.Thumb>" +
+                            "<Thumb Focusable='False'>" +
+                              "<Thumb.Template>" +
+                                "<ControlTemplate TargetType='Thumb'>" +
+                                  "<Border CornerRadius='3' Background='#5AFFFFFF'/>" +
+                                "</ControlTemplate>" +
+                              "</Thumb.Template>" +
+                            "</Thumb>" +
+                          "</Track.Thumb>" +
+                        "</Track>" +
+                      "</Grid>" +
+                    "</ControlTemplate>" +
+                  "</Setter.Value></Setter>" +
+                "</Style>";
+            _style = (W.Style)System.Windows.Markup.XamlReader.Parse(xaml);
+            return _style;
+        }
+
+        /// <summary>给滚动容器套上细滚动条</summary>
+        public static WC.ScrollViewer Apply(WC.ScrollViewer sv)
+        {
+            sv.Resources.Add(typeof(WC.Primitives.ScrollBar), Style());
+            return sv;
+        }
+    }
+
+    /// <summary>
     /// 深色确认框：和主界面同一套配色（卡片色 + 圆角 + 主/次按钮），
     /// 替代系统 MessageBox —— 系统浅色弹窗放在深色界面里非常割裂。
     /// </summary>
@@ -1268,6 +1315,9 @@ namespace HeadsetUi
             // 真窗口关闭只隐藏：WPF 窗口一旦 Close 就不能再 Show
             Closing += delegate(object sender, System.ComponentModel.CancelEventArgs e)
             {
+                // 由「确认 / 取消」按钮发起的关闭：已处理过保存或丢弃，不再追问
+                if (e_AllowClose) { e.Cancel = true; Hide(); return; }
+
                 // 有未保存改动时先问，和旧 MainForm 的行为保持一致。
                 // （之前这里直接 Hide，改了下拉框关窗就静默丢失）
                 if (_dirty)
@@ -1329,8 +1379,9 @@ namespace HeadsetUi
             Content = shell;
 
             BuildPages();
-            Select("设备");
+            Select("扬声器");
             _suppressDirty = false;   // 构造期间的所有赋值不算用户改动
+            UpdateActionButtons();    // 初始没有改动，「应用」应为灰
         }
 
         // ===== 标题栏 =====
@@ -1442,7 +1493,7 @@ namespace HeadsetUi
             head.Margin = new W.Thickness(20, 18, 0, 10);
             panel.Children.Add(head);
 
-            foreach (string name in new string[] { "设备", "麦克风", "高级", "日志", "关于" })
+            foreach (string name in new string[] { "常规", "扬声器", "麦克风", "日志", "关于" })
             {
                 var item = NavItem(name);
                 _navItems[name] = item;
@@ -1525,9 +1576,20 @@ namespace HeadsetUi
             right.VerticalAlignment = W.VerticalAlignment.Center;
             right.Margin = new W.Thickness(0, 0, 18, 0);
 
-            // 「检查更新」入口只保留在「关于」页，这里不再重复
-            var save = Theme.PrimaryButton("保存并应用", delegate { if (OnSave != null) OnSave(); });
-            right.Children.Add(save);
+            // 「检查更新」入口只保留在「关于」页，这里不再重复。
+            // 三个动作：确认=保存并关窗；取消=丢弃改动并关窗；应用=保存但不关窗。
+            // 没有未保存的改动时「应用」不可点。
+            // 顺序按需求：确认、取消、应用；高亮放在「应用」上（它是主要动作）
+            var okBtn = Theme.GhostButton("确认", delegate { DoConfirm(); });
+            okBtn.Margin = new W.Thickness(0, 0, 8, 0);
+            right.Children.Add(okBtn);
+
+            var cancel = Theme.GhostButton("取消", delegate { DoCancel(); });
+            cancel.Margin = new W.Thickness(0, 0, 8, 0);
+            right.Children.Add(cancel);
+
+            _btnApply = Theme.PrimaryButton("应用", delegate { DoApply(); });
+            right.Children.Add(_btnApply);
 
             bar.Children.Add(right);
             return bar;
@@ -1557,16 +1619,35 @@ namespace HeadsetUi
         // ===== 页面 =====
         void BuildPages()
         {
-            _pages["设备"] = BuildDevicePage();
+            _pages["扬声器"] = BuildSpeakerPage();
             _pages["麦克风"] = BuildMicPage();
-            _pages["高级"] = BuildAdvancedPage();
+            _pages["常规"] = BuildGeneralPage();
             _pages["日志"] = BuildLogPage();
             _pages["关于"] = BuildAboutPage();
 
-            foreach (var kv in _pages)
+            // 常规页选项变多会超出窗口高度，内容页统一套一层纵向滚动。
+            // 日志页自己就是可滚动的文本框，再包一层会出现双滚动条，跳过。
+            var keys = new List<string>(_pages.Keys);
+            foreach (string k in keys)
             {
-                kv.Value.Visibility = W.Visibility.Collapsed;
-                _host.Children.Add(kv.Value);
+                W.FrameworkElement page = _pages[k];
+                W.FrameworkElement host;
+                if (k == "日志")
+                {
+                    host = page;
+                }
+                else
+                {
+                    var sv = new WC.ScrollViewer();
+                    sv.VerticalScrollBarVisibility = WC.ScrollBarVisibility.Auto;
+                    sv.HorizontalScrollBarVisibility = WC.ScrollBarVisibility.Disabled;
+                    SlimScroll.Apply(sv);   // 细竖线滚动条
+                    sv.Content = page;
+                    host = sv;
+                }
+                host.Visibility = W.Visibility.Collapsed;
+                _pages[k] = host;
+                _host.Children.Add(host);
             }
         }
 
@@ -1582,10 +1663,10 @@ namespace HeadsetUi
         }
 
         /// <summary>设备页：两个下拉 + 接收器状态卡片</summary>
-        W.FrameworkElement BuildDevicePage()
+        W.FrameworkElement BuildSpeakerPage()
         {
             var root = new WC.StackPanel();
-            root.Children.Add(BuildPageHeader("设备", "选择要跟随的播放设备"));
+            root.Children.Add(BuildPageHeader("扬声器", "选择要跟随的播放设备"));
 
             var card = Theme.CardBox();
             var inner = new WC.StackPanel();
@@ -1677,10 +1758,10 @@ namespace HeadsetUi
         }
 
         /// <summary>高级页</summary>
-        W.FrameworkElement BuildAdvancedPage()
+        W.FrameworkElement BuildGeneralPage()
         {
             var root = new WC.StackPanel();
-            root.Children.Add(BuildPageHeader("高级", "轮询、启动行为与手动切换"));
+            root.Children.Add(BuildPageHeader("常规", "轮询、启动行为与手动切换"));
 
             // 轮询间隔
             var c1 = Theme.CardBox();
@@ -1706,6 +1787,16 @@ namespace HeadsetUi
             i2.Children.Add(_chkSync);
             c2.Child = i2;
             root.Children.Add(c2);
+
+            // 开机自启：和所有设置一样，点「应用/确认」才真正写入启动文件夹
+            var cStart = Theme.CardBox();
+            cStart.Margin = new W.Thickness(0, 16, 0, 0);
+            var iStart = new WC.StackPanel();
+            _chkStartup = new ToggleSwitch("开机自启", "登录 Windows 时自动启动，不用手动打开");
+            _chkStartup.Changed += delegate { MarkDirty(); };
+            iStart.Children.Add(_chkStartup);
+            cStart.Child = iStart;
+            root.Children.Add(cStart);
 
             // 切换模式
             var c3 = Theme.CardBox();
@@ -1810,14 +1901,10 @@ namespace HeadsetUi
             var desc = Theme.Text("戴上耳机自动切，摘下自动回音响。", 12, false, Theme.FgDim);
             desc.Margin = new W.Thickness(0, 6, 0, 0);
             i1.Children.Add(desc);
-            c1.Child = i1;
-            root.Children.Add(c1);
-
-            var c2 = Theme.CardBox();
-            c2.Margin = new W.Thickness(0, 16, 0, 0);
-            var i2 = new WC.StackPanel();
+            // 检查更新与项目主页和版本信息放同一张卡片
             var btnRow = new WC.StackPanel();
             btnRow.Orientation = WC.Orientation.Horizontal;
+            btnRow.Margin = new W.Thickness(0, 16, 0, 0);
             var upd = Theme.PrimaryButton("检查更新", delegate { if (OnCheckUpdate != null) OnCheckUpdate(); });
             upd.Margin = new W.Thickness(0, 0, 8, 0);
             btnRow.Children.Add(upd);
@@ -1825,19 +1912,10 @@ namespace HeadsetUi
             {
                 try { System.Diagnostics.Process.Start("https://github.com/Rinmoonrobot27K/headset-audio-switch-releases"); } catch { }
             }));
-            i2.Children.Add(btnRow);
+            i1.Children.Add(btnRow);
 
-            _chkStartup = new ToggleSwitch("开机自启", "登录 Windows 时自动启动，不用手动打开");
-            _chkStartup.Margin = new W.Thickness(0, 14, 0, 0);
-            _chkStartup.Changed += delegate
-            {
-                // 自启是立即生效的，不算「未保存的修改」，所以这里不调 MarkDirty
-                if (_suppressStartup) return;
-                if (OnStartupChanged != null) OnStartupChanged(_chkStartup.IsOn);
-            };
-            i2.Children.Add(_chkStartup);
-            c2.Child = i2;
-            root.Children.Add(c2);
+            c1.Child = i1;
+            root.Children.Add(c1);
             return root;
         }
 
@@ -1936,9 +2014,13 @@ namespace HeadsetUi
         // 关于页
         public WC.TextBlock _txtVersion;
         public ToggleSwitch _chkStartup;
+        WC.Border _btnApply;
+
+        /// <summary>当前自启开关的期望值（点应用/确认时由 App 写入启动文件夹）</summary>
+        public bool StartupEnabled { get { return _chkStartup != null && _chkStartup.IsOn; } }
         bool _suppressStartup;
 
-        public Action<bool> OnStartupChanged;   // true=启用开机自启
+        // 自启已改为"应用后生效"，不再需要即时回调
 
         /// <summary>日志追加（由 App 调用，带 200ms 合并，避免刷屏卡顿）</summary>
         public void AppendLog(string line)
@@ -2046,9 +2128,73 @@ namespace HeadsetUi
         {
             if (_suppressDirty) return;
             _dirty = true;
+            UpdateActionButtons();
         }
 
-        public void MarkClean() { _dirty = false; }
+        public void MarkClean() { _dirty = false; UpdateActionButtons(); }
+
+        /// <summary>应用：保存但不关窗（失败就留在窗口，让用户看到提示）</summary>
+        void DoApply()
+        {
+            if (!_dirty) return;   // 没有改动就不做任何事（按钮本应已置灰）
+            bool ok = false;
+            try { if (SaveNow != null) ok = SaveNow(); } catch { ok = false; }
+            if (ok) { _dirty = false; UpdateActionButtons(); }
+        }
+
+        /// <summary>确认：保存后关窗；保存失败不关，避免改动悄悄丢掉</summary>
+        void DoConfirm()
+        {
+            if (_dirty)
+            {
+                bool ok = false;
+                try { if (SaveNow != null) ok = SaveNow(); } catch { ok = false; }
+                if (!ok) return;
+                _dirty = false;
+            }
+            UpdateActionButtons();
+            e_AllowClose = true;
+            try { Close(); } finally { e_AllowClose = false; }
+        }
+
+        /// <summary>取消：丢弃本次改动（控件恢复成磁盘上生效的配置）后关窗</summary>
+        void DoCancel()
+        {
+            if (_dirty)
+            {
+                try { if (ReloadConfig != null) ReloadConfig(); } catch { }
+                _dirty = false;
+            }
+            UpdateActionButtons();
+            e_AllowClose = true;
+            try { Close(); } finally { e_AllowClose = false; }
+        }
+
+        bool e_AllowClose;
+
+        /// <summary>启动文件夹里是否有本程序的快捷方式（自启的真实状态）</summary>
+        static bool StartupShortcutExists()
+        {
+            try
+            {
+                string lnk = System.IO.Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.Startup),
+                    "耳机音频自动切换.lnk");
+                return System.IO.File.Exists(lnk);
+            }
+            catch { return false; }
+        }
+
+        /// <summary>没有未保存改动时「应用」置灰不可点</summary>
+        void UpdateActionButtons()
+        {
+            if (_btnApply == null) return;
+            bool can = _dirty;
+            // 自绘 Border 不会因为 IsEnabled=false 自动屏蔽点击，必须同时关掉命中测试
+            _btnApply.IsEnabled = can;
+            _btnApply.IsHitTestVisible = can;
+            _btnApply.Opacity = can ? 1.0 : 0.45;
+        }
 
         /// <summary>
         /// 把配置回灌到控件。
@@ -2070,6 +2216,8 @@ namespace HeadsetUi
                 if (_chkGuard != null) _chkGuard.IsOn = cfg.MicGuard;
                 if (_chkSync != null) _chkSync.IsOn = cfg.SyncOnStart;
                 if (_txtPoll != null) _txtPoll.Text = cfg.PollMs.ToString();
+                // 自启的真实状态在文件系统里（启动文件夹的快捷方式），不在 config.ini
+                if (_chkStartup != null) _chkStartup.IsOn = StartupShortcutExists();
             }
             finally { _suppressDirty = false; }
         }
