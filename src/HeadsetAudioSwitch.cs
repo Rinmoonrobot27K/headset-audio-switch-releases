@@ -1042,7 +1042,7 @@ namespace Has
                         // 诊断：把底层读失败的具体形态打进日志（首次 + 每 10 次一条），
                         // 用来区分「设备完全静默」「读还挂起」「收到回包但格式不符」
                         noReplyCount++;
-                        if (noReplyCount == 1 || noReplyCount % 60 == 0)
+                        if (noReplyCount == 1 || noReplyCount % 240 == 0)
                             Log("[诊断] 连续无回包 " + noReplyCount + " 次：" + Dongle.LastDiag
                                 + (Dongle.WriteFailed ? " [写失败]" : ""));
                         if (Dongle.WriteFailed)
@@ -1125,7 +1125,14 @@ namespace Has
                                 }
                             }
                         }
-                        Thread.Sleep(cfg.PollMs);
+
+                        // 已判定离线（耳机没开机）后放慢轮询：
+                        // 接收器不会主动推数据，必须持续发查询才能在开机时发现，
+                        // 所以不能停；但离线时没必要每 500ms 空转一次（每次还要等 600ms 超时）。
+                        // 放慢到 1.5 秒，开机最多迟 1.5 秒被发现，代价可接受。
+                        bool offlineConfirmed = noReplySince != DateTime.MinValue
+                                                && (DateTime.Now - noReplySince).TotalSeconds >= 3;
+                        Thread.Sleep(offlineConfirmed ? Math.Max(cfg.PollMs, 1500) : cfg.PollMs);
                         continue;
                     }
                     noReplySince = DateTime.MinValue;
@@ -3717,7 +3724,7 @@ namespace Has
     // MAJOR 架构级变更 / MINOR 新增功能 / PATCH 修 bug
     public static class AppInfo
     {
-        public const string Version = "1.3.36";
+        public const string Version = "1.3.37";
         public const string BuildDate = "2026-12-08";
 
         /// <summary>
