@@ -1,7 +1,7 @@
 {
-  "version": "1.3.37",
+  "version": "1.3.38",
   "exe_url": "https://raw.githubusercontent.com/Rinmoonrobot27K/headset-audio-switch-releases/main/HeadsetAudioSwitch.exe",
-  "notes": "离线自适应降频：判定耳机未开机后轮询间隔放慢到 1.5 秒（轮询不能停，否则发现不了开机）；诊断日志降到约 8 分钟一条",
-  "date": "2026-12-12 21:00",
-  "size": 155136
+  "notes": "日志页打开即停在最新一行；离线自适应降频（1.5 秒）与诊断日志降噪（约 8 分钟一条）",
+  "date": "2026-12-13 00:34",
+  "size": 155648
 }

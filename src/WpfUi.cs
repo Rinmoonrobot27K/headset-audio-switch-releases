@@ -1574,6 +1574,21 @@ namespace HeadsetUi
             _current = name;
 
             foreach (var kv in _pages) kv.Value.Visibility = (kv.Key == name) ? W.Visibility.Visible : W.Visibility.Collapsed;
+            // 切到日志页：滚到最新一行。
+            // 注意要排到 Background 优先级，此时布局已完成，ScrollToEnd 才真的生效；
+            // 直接调用会落在 Text 刚设置、还没测量的时刻，滚不动（就是"永远停在最上面"的原因）。
+            if (name == "日志" && _txtLog != null)
+            {
+                try
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        try { _txtLog.ScrollToEnd(); } catch { }
+                    }), System.Windows.Threading.DispatcherPriority.Background);
+                }
+                catch { }
+            }
+
             foreach (var kv in _navItems)
             {
                 bool on = kv.Key == name;
@@ -2121,7 +2136,14 @@ namespace HeadsetUi
                 var sb = new System.Text.StringBuilder();
                 for (int i = from; i < lines.Length; i++) sb.AppendLine(lines[i]);
                 _txtLog.Text = sb.ToString();
-                _txtLog.ScrollToEnd();
+                try
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        try { _txtLog.ScrollToEnd(); } catch { }
+                    }), System.Windows.Threading.DispatcherPriority.Background);
+                }
+                catch { }
             }
             catch { }
         }
