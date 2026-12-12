@@ -1042,7 +1042,7 @@ namespace Has
                         // 诊断：把底层读失败的具体形态打进日志（首次 + 每 10 次一条），
                         // 用来区分「设备完全静默」「读还挂起」「收到回包但格式不符」
                         noReplyCount++;
-                        if (noReplyCount == 1 || noReplyCount % 10 == 0)
+                        if (noReplyCount == 1 || noReplyCount % 60 == 0)
                             Log("[诊断] 连续无回包 " + noReplyCount + " 次：" + Dongle.LastDiag
                                 + (Dongle.WriteFailed ? " [写失败]" : ""));
                         if (Dongle.WriteFailed)
@@ -1101,11 +1101,28 @@ namespace Has
                             }
                             else
                             {
-                                // 运行中失联（曾读到过）：不自动切回音响，避免听歌/语音中途声音被抢走
-                                if (noReplySec >= 30)
-                                    SetState(HeadsetState.NotResponding, "接收器已插好，但读不到耳机状态：开关一次耳机或拔插接收器");
+                                // 【已确认的领域知识】接收器不回包 = 耳机没有开机（关机/收起/没电）。
+                                // 所以运行中失联在语义上等同于"摘下耳机"，应当切回音响。
+                                //
+                                // 旧逻辑为了"避免听歌/语音中途声音被抢走"，失联后 30 秒仍不切换，
+                                // 结果摘下耳机后声音还挂在已经断电的耳机通道上，反而更像故障。
+                                //
+                                // 3 秒防抖：接收器重配、USB 调度抖动这类瞬时无回包不会被误判；
+                                // 真关机时 3 秒也足够快（poll_ms=500 时约 3 轮）。
+                                if (noReplySec >= 3)
+                                {
+                                    SetState(HeadsetState.Offline, "接收器无回包，判定耳机已关机");
+                                    if (Forced == HeadsetState.Unknown && applied != HeadsetState.Offline)
+                                    {
+                                        applied = HeadsetState.Offline;
+                                        ApplyGroup(HeadsetState.Offline);
+                                    }
+                                    TrackOutput();
+                                }
                                 else
-                                    SetState(HeadsetState.NotResponding, "接收器无回包，正在继续尝试…");
+                                {
+                                    SetState(HeadsetState.NotResponding, "接收器无回包，正在确认耳机是否开机…");
+                                }
                             }
                         }
                         Thread.Sleep(cfg.PollMs);
@@ -3700,7 +3717,7 @@ namespace Has
     // MAJOR 架构级变更 / MINOR 新增功能 / PATCH 修 bug
     public static class AppInfo
     {
-        public const string Version = "1.3.35";
+        public const string Version = "1.3.36";
         public const string BuildDate = "2026-12-08";
 
         /// <summary>
