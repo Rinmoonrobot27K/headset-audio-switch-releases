@@ -66,7 +66,7 @@ $srcFiles = @(
     'HeadsetAudioSwitch.cs',
     'WpfUi.cs',
     'app.manifest',
-    'build.ps1', 'deploy.ps1', 'install.ps1', 'uninstall.ps1', 'publish.ps1',
+    'build.ps1', 'deploy.ps1', 'install.ps1', 'uninstall.ps1', 'publish.ps1', 'release.ps1',
     'start.cmd', 'stop.cmd', 'stop.ps1'
 )
 $dstSrc = Join-Path $RepoDir 'src'
@@ -116,6 +116,20 @@ try {
     Write-Host "=== 已发布 v$version ===" -ForegroundColor Green
     Write-Host "  程序下载: https://github.com/Rinmoonrobot27K/headset-audio-switch-releases/raw/main/HeadsetAudioSwitch.exe"
     Write-Host "  版本清单: https://raw.githubusercontent.com/Rinmoonrobot27K/headset-audio-switch-releases/main/version.json"
+    Write-Host ""
+
+    # 自动建/更新 Release（私有 + 公开两个仓库），保证两边 latest 一致。
+    # 需要 GITHUB_TOKEN；没有就跳过，不影响文件发布。
+    $relScript = Join-Path $srcDir 'release.ps1'
+    if (Test-Path $relScript) {
+        if ($env:GITHUB_TOKEN) {
+            Write-Host "=== 创建/更新 Release ===" -ForegroundColor Cyan
+            & powershell -NoProfile -ExecutionPolicy Bypass -File $relScript -Tag ('v' + $version) -Notes $manifest.notes
+        }
+        else {
+            Write-Host "未设置 GITHUB_TOKEN，跳过 Release 创建" -ForegroundColor Yellow
+        }
+    }
 }
 finally {
     Pop-Location
