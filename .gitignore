@@ -5,6 +5,8 @@
 *.obj
 *.ilk
 *.manifest
+# 例外：app.manifest 是源码的一部分（build.ps1 的 /win32manifest 要用），不能忽略
+!src/app.manifest
 
 # 图标注入预览
 app-icon-preview.png
