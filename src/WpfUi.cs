@@ -1525,10 +1525,7 @@ namespace HeadsetUi
             right.VerticalAlignment = W.VerticalAlignment.Center;
             right.Margin = new W.Thickness(0, 0, 18, 0);
 
-            var upd = Theme.GhostButton("检查更新", delegate { if (OnCheckUpdate != null) OnCheckUpdate(); });
-            upd.Margin = new W.Thickness(0, 0, 10, 0);
-            right.Children.Add(upd);
-
+            // 「检查更新」入口只保留在「关于」页，这里不再重复
             var save = Theme.PrimaryButton("保存并应用", delegate { if (OnSave != null) OnSave(); });
             right.Children.Add(save);
 
@@ -1830,9 +1827,15 @@ namespace HeadsetUi
             }));
             i2.Children.Add(btnRow);
 
-            _txtStartup = Theme.Text("开机自启：检测中…", 12, false, Theme.FgDim);
-            _txtStartup.Margin = new W.Thickness(0, 14, 0, 0);
-            i2.Children.Add(_txtStartup);
+            _chkStartup = new ToggleSwitch("开机自启", "登录 Windows 时自动启动，不用手动打开");
+            _chkStartup.Margin = new W.Thickness(0, 14, 0, 0);
+            _chkStartup.Changed += delegate
+            {
+                // 自启是立即生效的，不算「未保存的修改」，所以这里不调 MarkDirty
+                if (_suppressStartup) return;
+                if (OnStartupChanged != null) OnStartupChanged(_chkStartup.IsOn);
+            };
+            i2.Children.Add(_chkStartup);
             c2.Child = i2;
             root.Children.Add(c2);
             return root;
@@ -1932,7 +1935,10 @@ namespace HeadsetUi
 
         // 关于页
         public WC.TextBlock _txtVersion;
-        public WC.TextBlock _txtStartup;
+        public ToggleSwitch _chkStartup;
+        bool _suppressStartup;
+
+        public Action<bool> OnStartupChanged;   // true=启用开机自启
 
         /// <summary>日志追加（由 App 调用，带 200ms 合并，避免刷屏卡顿）</summary>
         public void AppendLog(string line)
@@ -1994,10 +2000,15 @@ namespace HeadsetUi
             if (_txtVersion != null) _txtVersion.Text = v;
         }
 
-        /// <summary>更新开机自启状态文字</summary>
-        public void SetStartupText(string text)
+        /// <summary>同步开机自启开关状态（程序读取/修改后调用）</summary>
+        public void SetStartupOption(bool enabled)
         {
-            if (_txtStartup != null) _txtStartup.Text = text;
+            _suppressStartup = true;
+            try
+            {
+                if (_chkStartup != null) _chkStartup.IsOn = enabled;
+            }
+            finally { _suppressStartup = false; }
         }
 
         /// <summary>读出界面上的轮询间隔（非法则返回 0）</summary>

@@ -1,7 +1,7 @@
 {
-  "version": "1.3.26",
+  "version": "1.3.27",
   "exe_url": "https://raw.githubusercontent.com/Rinmoonrobot27K/headset-audio-switch-releases/main/HeadsetAudioSwitch.exe",
-  "notes": "修复自动更新链路：更新批处理改为重试直到文件可写（原来固定 3 秒会静默失败）、下载后校验大小、Exit 切回 UI 线程；更新确认框改为深色",
-  "date": "2026-12-12 19:01",
-  "size": 143872
+  "notes": "开机自启改为可点击开关（立即生效，失败会回滚并提示）；移除主窗右下角重复的检查更新，仅保留关于页入口",
+  "date": "2026-12-12 19:15",
+  "size": 144896
 }

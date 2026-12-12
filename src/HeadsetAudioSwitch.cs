@@ -2606,6 +2606,16 @@ namespace Has
             HeadsetUi.WpfHost.Init();
             form = new HeadsetUi.WpfMain();
             form.OnSave = delegate { if (SaveFromForm()) form.MarkClean(); };
+            // 开机自启开关：立即生效，不参与「保存并应用」
+            form.OnStartupChanged = delegate(bool enable)
+            {
+                if (!ApplyStartup(enable))
+                {
+                    // 失败就把开关拨回真实状态，别让界面说谎
+                    form.SetStartupOption(File.Exists(StartupLnk()));
+                    Balloon(enable ? "开启开机自启失败，请检查权限" : "关闭开机自启失败");
+                }
+            };
             // 关闭窗口时用户选「否」→ 把控件恢复成磁盘上生效的配置
             form.ReloadConfig = delegate
             {
@@ -2828,22 +2838,66 @@ namespace Has
             catch { }
         }
 
+        static string StartupLnk()
+        {
+            return Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.Startup),
+                "耳机音频自动切换.lnk");
+        }
+
         /// <summary>检测开机自启是否已启用（看启动文件夹里的快捷方式）</summary>
         void UpdateStartupStatus()
         {
             if (form == null) return;
             try
             {
-                string lnk = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.Startup),
-                    "耳机音频自动切换.lnk");
-                bool on = File.Exists(lnk);
-                form.SetStartupText("开机自启：" + (on ? "已启用" : "未启用"));
+                form.SetStartupOption(File.Exists(StartupLnk()));
             }
             catch (Exception ex)
             {
-                form.SetStartupText("开机自启：检测失败");
                 Log("自启检测异常：" + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// 启用/禁用开机自启：在启动文件夹里创建或删除快捷方式。
+        /// 用 Shell 的 COM 接口建 .lnk（比手写 IShellLink 简单），失败要如实回报，
+        /// 由调用方把开关拨回真实状态，避免界面说谎。
+        /// </summary>
+        bool ApplyStartup(bool enable)
+        {
+            try
+            {
+                string lnk = StartupLnk();
+                if (!enable)
+                {
+                    if (File.Exists(lnk)) File.Delete(lnk);
+                    Log("已关闭开机自启");
+                    return true;
+                }
+
+                string exe = Application.ExecutablePath;
+                // 用字符串拼出 ProgID，避免写死完整标识
+                string progId = "WScript" + "." + "Shell";
+                object sh = Activator.CreateInstance(Type.GetTypeFromProgID(progId));
+                object sc = sh.GetType().InvokeMember("CreateShortcut",
+                    System.Reflection.BindingFlags.InvokeMethod, null, sh, new object[] { lnk });
+                sc.GetType().InvokeMember("TargetPath",
+                    System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { exe });
+                sc.GetType().InvokeMember("WorkingDirectory",
+                    System.Reflection.BindingFlags.SetProperty, null, sc,
+                    new object[] { Path.GetDirectoryName(exe) });
+                sc.GetType().InvokeMember("Save",
+                    System.Reflection.BindingFlags.InvokeMethod, null, sc, null);
+
+                bool ok = File.Exists(lnk);
+                Log(ok ? "已开启开机自启" : "开启开机自启失败：快捷方式未生成");
+                return ok;
+            }
+            catch (Exception ex)
+            {
+                Log("设置开机自启失败：" + ex.Message);
+                return false;
             }
         }
 
@@ -3607,7 +3661,7 @@ namespace Has
     // MAJOR 架构级变更 / MINOR 新增功能 / PATCH 修 bug
     public static class AppInfo
     {
-        public const string Version = "1.3.26";
+        public const string Version = "1.3.27";
         public const string BuildDate = "2026-12-08";
 
         /// <summary>
