@@ -34,12 +34,23 @@ if (Test-Path $ui) {
     $sources += $ui
 }
 
+# 注意：反引号续行链中间不能插注释行，会把命令截断（会导致 csc 收不到源文件）。
+# 下面的输出处理同时显示 error 和 warning——以前只打印 error，警告被全部吞掉。
 & $csc /nologo /target:winexe /platform:x64 /optimize+ "/out:$out" `
     "/win32manifest:$(Join-Path $srcDir 'app.manifest')" `
     /r:"$fwDir\System.Windows.Forms.dll" /r:"$fwDir\System.Drawing.dll" /r:"$fwDir\System.dll" `
     /r:"$fwDir\System.Core.dll" `
     $uiRefs `
-    $sources 2>&1 | ForEach-Object { if ($_ -match 'error') { Write-Host $_ -ForegroundColor Red } }
+    $sources 2>&1 | ForEach-Object {
+        if ($_ -match ': error ') { Write-Host $_ -ForegroundColor Red }
+        elseif ($_ -match 'warning') { Write-Host $_ -ForegroundColor Yellow }
+    }
+
+# 编译器退出码才是权威：编译失败时旧 exe 仍在，用 Test-Path 判断会假报"编译成功"
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "编译失败（compiler exit $LASTEXITCODE）" -ForegroundColor Red
+    exit 1
+}
 
 if (Test-Path $out) {
     $fi = Get-Item $out

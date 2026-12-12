@@ -202,7 +202,11 @@ namespace HeadsetUi
                 Topmost = false;
                 Focus();
             }
-            catch { }
+            catch (Exception ex)
+            {
+                // 以前这里静默吞掉：窗口没能显示时完全没有线索
+                try { if (WpfHost.Logger != null) WpfHost.Logger("ShowSoft 失败：" + ex.Message); } catch { }
+            }
         }
     }
 
@@ -1819,20 +1823,8 @@ namespace HeadsetUi
             var root = new WC.StackPanel();
             root.Children.Add(BuildPageHeader("常规", "轮询、启动行为与手动切换"));
 
-            // 轮询间隔
-            var c1 = Theme.CardBox();
-            var i1 = new WC.StackPanel();
-            i1.Children.Add(Theme.Text("轮询间隔（毫秒）", 13, true));
-            var sub = Theme.Text("越小反应越快，但 CPU 占用略高。建议 300–1000。", 12, false, Theme.FgDim);
-            sub.Margin = new W.Thickness(0, 4, 0, 10);
-            i1.Children.Add(sub);
-            _txtPoll = Theme.Input("500");
-            _txtPoll.TextChanged += delegate { MarkDirty(); };
-            _txtPoll.Width = 120;
-            _txtPoll.HorizontalAlignment = W.HorizontalAlignment.Left;
-            i1.Children.Add(_txtPoll);
-            c1.Child = i1;
-            root.Children.Add(c1);
+            // 「轮询间隔」不再暴露给用户：响应速度由 3 秒防抖 + 600ms 超时主导，
+            // 把毫秒数交给用户只会造成"调了没感觉"的困惑。配置项仍保留在 config.ini。
 
             // 启动行为
             var c2 = Theme.CardBox();
@@ -2078,7 +2070,6 @@ namespace HeadsetUi
         public DarkCombo _cbSpkMic;
 
         // 高级页
-        public WC.TextBox _txtPoll;
         public ToggleSwitch _chkSync;
         WC.Border _segAuto, _segHead, _segSpk;
 
@@ -2099,7 +2090,6 @@ namespace HeadsetUi
 
         /// <summary>当前自启开关的期望值（点应用/确认时由 App 写入启动文件夹）</summary>
         public bool StartupEnabled { get { return _chkStartup != null && _chkStartup.IsOn; } }
-        bool _suppressStartup;
 
         // 自启已改为"应用后生效"，不再需要即时回调
 
@@ -2180,21 +2170,11 @@ namespace HeadsetUi
                 try { Dispatcher.BeginInvoke(new Action(delegate { SetStartupOption(enabled); })); } catch { }
                 return;
             }
-            _suppressStartup = true;
-            try
-            {
-                if (_chkStartup != null) _chkStartup.IsOn = enabled;
-            }
-            finally { _suppressStartup = false; }
+            // IsOn 的 setter 只做动画、不触发 Changed，所以这里不需要抑制标志
+            if (_chkStartup != null) _chkStartup.IsOn = enabled;
         }
 
         /// <summary>读出界面上的轮询间隔（非法则返回 0）</summary>
-        public int GetPollMs()
-        {
-            if (_txtPoll == null) return 0;
-            int v;
-            return int.TryParse(_txtPoll.Text.Trim(), out v) ? v : 0;
-        }
 
         // ================= 与旧 MainForm 对齐的公开接口（App 不用改） =================
 
@@ -2209,7 +2189,6 @@ namespace HeadsetUi
         public bool MicEnabled { get { return _chkMic != null && _chkMic.IsOn; } }
         public bool MicGuardEnabled { get { return _chkGuard != null && _chkGuard.IsOn; } }
         public bool SyncOnStart { get { return _chkSync != null && _chkSync.IsOn; } }
-        public int PollMs { get { return GetPollMs(); } }
         public int[] Roles { get { return new int[] { 0, 2 }; } }
 
         // —— 未保存修改跟踪 ——
@@ -2386,7 +2365,6 @@ namespace HeadsetUi
                 if (_chkMic != null) _chkMic.IsOn = cfg.MicEnabled;
                 if (_chkGuard != null) _chkGuard.IsOn = cfg.MicGuard;
                 if (_chkSync != null) _chkSync.IsOn = cfg.SyncOnStart;
-                if (_txtPoll != null) _txtPoll.Text = cfg.PollMs.ToString();
                 // 自启的真实状态在文件系统里（启动文件夹的快捷方式），不在 config.ini
                 if (_chkStartup != null) _chkStartup.IsOn = StartupShortcutExists();
             }

@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Reflection;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -44,6 +45,8 @@ namespace Has
         // 通话时是否保护麦克风：开启后检测到有人用麦克风就跳过切换。
         // 实测 oopz 通话中切麦克风已不会中断声音，默认关闭
         public bool MicGuard = false;
+        /// <summary>仅允许微软签名 DLL 加载（阻止游戏加加等覆盖层注入），默认开启</summary>
+        public bool BlockInject = true;
 
         // 见过的设备清单（含当前不在线的）：这样接收器被拔掉时，
         // 下拉框里仍能看到耳机/耳机麦的选项，而不是只剩在线的 Realtek
@@ -98,6 +101,7 @@ namespace Has
             if (kv.ContainsKey("poll_ms")) int.TryParse(kv["poll_ms"], out PollMs);
             if (kv.ContainsKey("sync_on_start")) SyncOnStart = kv["sync_on_start"] != "0";
             if (kv.ContainsKey("mic_guard")) MicGuard = kv["mic_guard"] == "1";
+            if (kv.ContainsKey("block_inject")) BlockInject = kv["block_inject"] != "0";
             LoadKnown("devices_play.txt", KnownPlay);
             LoadKnown("devices_mic.txt", KnownMic);
             if (kv.ContainsKey("roles"))
@@ -146,6 +150,7 @@ namespace Has
             sb.AppendLine("poll_ms=" + PollMs);
             sb.AppendLine("sync_on_start=" + (SyncOnStart ? "1" : "0"));
             sb.AppendLine("mic_guard=" + (MicGuard ? "1" : "0"));
+            sb.AppendLine("block_inject=" + (BlockInject ? "1" : "0"));
             sb.AppendLine("roles=" + string.Join(",", Roles));
             sb.AppendLine("fingerprint=" + (Fingerprint ?? ""));
             // 原子写：先写临时文件再替换。
@@ -989,6 +994,23 @@ namespace Has
         int micBaselineToken = 0;            // 基线采样代号：只让最新一次写入
         readonly object micTokenLock = new object();
 
+        // 系统休眠/唤醒后的宽限期：唤醒时音频设备与接收器都要几秒才恢复，
+        // 这段时间读不到回包是正常的，不能判成"耳机关机"去切音响。
+        long resumeGraceTicks = 0;
+
+        /// <summary>系统从休眠恢复时调用：8 秒内不按"无回包"判定耳机关机</summary>
+        public void NotifyResume()
+        {
+            System.Threading.Interlocked.Exchange(
+                ref resumeGraceTicks, DateTime.UtcNow.AddSeconds(8).Ticks);
+        }
+
+        bool InResumeGrace()
+        {
+            long t = System.Threading.Interlocked.Read(ref resumeGraceTicks);
+            return t != 0 && DateTime.UtcNow.Ticks < t;
+        }
+
         Config cfg;
         public Action<HeadsetState, string> OnStateChanged;
         public Action<string> OnLog;
@@ -1082,16 +1104,15 @@ namespace Has
                             {
                                 // 冷启动阶段（从未成功读到过数据）：约 3 秒内无回包即按「耳机未开机」
                                 // 处理并切到音响，避免开机干等或误报警；戴上耳机开机后会立刻唤醒并切回。
-                                if (noReplySec >= 3)
+                                if (noReplySec >= 3 && !InResumeGrace())
                                 {
                                     SetState(HeadsetState.Offline, "接收器已插，读不到耳机状态（按未开机处理）：开关一次耳机即可恢复识别");
                                     if (Forced == HeadsetState.Unknown && applied != HeadsetState.Offline)
                                     {
-                                        applied = HeadsetState.Offline;
                                         if (firstSync && !cfg.SyncOnStart)
                                             Log("启动时不切换（sync_on_start=0），仅记录状态：耳机离线（按未开机处理）");
-                                        else
-                                            ApplyGroup(HeadsetState.Offline);
+                                        else if (ApplyGroup(HeadsetState.Offline))
+                                            applied = HeadsetState.Offline;
                                         firstSync = false;
                                     }
                                     TrackOutput();
@@ -1109,13 +1130,13 @@ namespace Has
                                 //
                                 // 3 秒防抖：接收器重配、USB 调度抖动这类瞬时无回包不会被误判；
                                 // 真关机时 3 秒也足够快（poll_ms=500 时约 3 轮）。
-                                if (noReplySec >= 3)
+                                if (noReplySec >= 3 && !InResumeGrace())
                                 {
                                     SetState(HeadsetState.Offline, "接收器无回包，判定耳机已关机");
                                     if (Forced == HeadsetState.Unknown && applied != HeadsetState.Offline)
                                     {
-                                        applied = HeadsetState.Offline;
-                                        ApplyGroup(HeadsetState.Offline);
+                                        if (ApplyGroup(HeadsetState.Offline))
+                                            applied = HeadsetState.Offline;
                                     }
                                     TrackOutput();
                                 }
@@ -1162,7 +1183,7 @@ namespace Has
                             SetState(st, "链路值 0x" + v.ToString("X2") + "（已复核）");
                             if (Forced == HeadsetState.Unknown && applied != st)
                             {
-                                applied = st;
+                                bool switched = true;
                                 if (firstSync && !cfg.SyncOnStart)
                                 {
                                     // 启动时不打断当前输出，只把状态记下来，等真正开关耳机再响应
@@ -1171,10 +1192,12 @@ namespace Has
                                 }
                                 else
                                 {
-                                    ApplyGroup(st);
+                                    switched = ApplyGroup(st);
                                     // 注意：切换后不要关句柄重连。接收器重配期间关句柄是把它推向不响应期的
                                     // 主要诱因之一，保持句柄、继续查询反而更容易恢复
                                 }
+                                // 只有真切成功才记为"已应用"；失败时不记录，下一轮会自动重试
+                                if (switched) applied = st;
                                 firstSync = false;
                             }
                         }
@@ -1323,27 +1346,35 @@ namespace Has
             else if (OnLog != null) OnLog("当前状态未知，无法切换");
         }
 
-        void ApplyGroup(HeadsetState group)
+        /// <summary>
+        /// 执行一组切换，返回播放是否真的切成功。
+        /// 调用方必须用它决定是否更新 applied：切换失败（设备暂时枚举不到、
+        /// 驱动重载中）如果也标记成"已应用"，就再也不会重试了。
+        /// </summary>
+        bool ApplyGroup(HeadsetState group)
         {
-            ApplyPlayback(group);
+            bool ok = ApplyPlayback(group);
             ApplyMic(group, false);   // 自动切换时保留通话保护
+            return ok;
         }
 
         // 只负责播放输出
-        void ApplyPlayback(HeadsetState group)
+        bool ApplyPlayback(HeadsetState group)
         {
-            if (string.IsNullOrEmpty(cfg.HeadsetId) || string.IsNullOrEmpty(cfg.SpeakerId)) return;
+            if (string.IsNullOrEmpty(cfg.HeadsetId) || string.IsNullOrEmpty(cfg.SpeakerId)) return false;
             bool on = group == HeadsetState.Online;
             var sw = System.Diagnostics.Stopwatch.StartNew();
             var devs = Audio.EnumDevices(false);
             Device target = on
                 ? Config.FindDevice(cfg.HeadsetId, cfg.HeadsetName, devs)
                 : Config.FindDevice(cfg.SpeakerId, cfg.SpeakerName, devs);
-            if (target == null) { Log("播放目标未找到，跳过"); return; }
+            if (target == null) { Log("播放目标未找到，跳过（下次轮询会重试）"); return false; }
             bool ok = Audio.SwitchTo(target, cfg.Roles);
             Log((ok ? "OK  播放 -> " : "FAIL 播放 -> ") + target.Name
-                + " (" + sw.ElapsedMilliseconds + "ms)");
+                + " (" + sw.ElapsedMilliseconds + "ms)"
+                + (ok ? "" : "（下次轮询会重试）"));
             Observe("切换", (on ? "耳机" : "音响") + "," + sw.ElapsedMilliseconds);
+            return ok;
         }
 
         // 只负责麦克风输入。force=true 用于手动切换：跳过通话检测强制生效
@@ -2608,6 +2639,19 @@ namespace Has
             AppInfo.Root = root;
             cfg = new Config(root);
             cfg.Load();
+            // 配置迁移：老版本的 config.ini 没有 block_inject 这一行，
+            // 用户想在出问题时关掉注入拦截会找不到入口。缺就补写一次。
+            try
+            {
+                string cfgFile = Path.Combine(root, "config.ini");
+                if (File.Exists(cfgFile)
+                    && File.ReadAllText(cfgFile, Encoding.UTF8).IndexOf("block_inject", StringComparison.Ordinal) < 0)
+                {
+                    cfg.Save();
+                    Log("配置已补写 block_inject（注入拦截开关）");
+                }
+            }
+            catch { }
             if (cfg.LoadError != null) Log("配置读取失败，已使用默认值：" + cfg.LoadError);
 
             // 先把 HID 读起来，再去做音频枚举和 UI 初始化。
@@ -2618,6 +2662,23 @@ namespace Has
             worker.OnLog = Log;
             worker.OnOutputChanged = delegate(bool isHead) { RefreshTrayAsync(); RefreshMiniAsync(); };
             worker.OnObserve = Observe;
+            // 合盖/休眠唤醒后，设备与接收器需要恢复时间，给 worker 一个宽限期
+            try
+            {
+                Microsoft.Win32.SystemEvents.PowerModeChanged +=
+                    delegate(object s2, Microsoft.Win32.PowerModeChangedEventArgs e2)
+                {
+                    if (e2.Mode != Microsoft.Win32.PowerModes.Resume) return;
+                    try
+                    {
+                        Log("系统从休眠恢复，给接收器 8 秒恢复时间（期间不按无回包判关机）");
+                        worker.NotifyResume();
+                    }
+                    catch { }
+                };
+            }
+            catch (Exception ex) { Log("注册电源事件失败（忽略）：" + ex.Message); }
+
             workerThread = new Thread(worker.Run);
             workerThread.IsBackground = true;
             workerThread.Start();
@@ -2726,7 +2787,7 @@ namespace Has
             InstanceCmd.Listen(delegate(string cmd)
             {
                 if (cmd == "exit") { Log("收到退出命令，正常退出"); Exit(); }
-                else if (cmd == "open") { ShowForm(); }
+                else if (cmd == "open") { Log("收到 open 命令，打开主窗口"); ShowForm(); }
             });
 
             bool needConfig = cfg.HeadsetId == null || cfg.SpeakerId == null
@@ -2920,6 +2981,13 @@ namespace Has
         void ShowForm()
         {
             if (form == null) return;
+            // --open 命令来自命名管道的监听线程，直接操作 WPF 窗口会抛跨线程异常
+            // （异常又被 ShowSoft 内部的 catch 吞掉，表现为"点了没反应"）
+            try
+            {
+                if (form.InvokeRequired) { form.BeginInvoke(new Action(ShowForm)); return; }
+            }
+            catch { }
             try
             {
                 form.RefreshDevices();
@@ -3137,7 +3205,8 @@ namespace Has
                 if (hm != null) { cfg.HeadsetMicId = hm.Id; cfg.HeadsetMicName = CleanName(hm.Name); }
                 if (sm != null) { cfg.SpeakerMicId = sm.Id; cfg.SpeakerMicName = CleanName(sm.Name); }
             }
-            cfg.PollMs = form.PollMs;
+            // poll_ms 不再由界面维护：保留 config.ini 里的原值（默认 500），
+            // 用户想改只能编辑配置文件
             cfg.SyncOnStart = form.SyncOnStart;
             cfg.MicGuard = form.MicGuardEnabled;
             cfg.Roles = form.Roles;
@@ -3724,7 +3793,7 @@ namespace Has
     // MAJOR 架构级变更 / MINOR 新增功能 / PATCH 修 bug
     public static class AppInfo
     {
-        public const string Version = "1.3.38";
+        public const string Version = "1.3.39";
         public const string BuildDate = "2026-12-08";
 
         /// <summary>
@@ -3791,7 +3860,6 @@ namespace Has
 
 class Entry
     {
-        public static string Root;
 
         [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
@@ -3814,6 +3882,12 @@ class Entry
         /// 必须在加载 WPF 之前调用（策略对后续的加载生效）。
         /// 失败不报错：老系统不支持或已被其它策略锁定，程序照常运行。
         /// </summary>
+        static string EarlyRoot()
+        {
+            try { return Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location); }
+            catch { return AppDomain.CurrentDomain.BaseDirectory; }
+        }
+
         static void ApplyInjectBlock(string root)
         {
             try
@@ -3870,8 +3944,20 @@ class Entry
                 if (args != null && args.Length > 0)
                 {
                     string cmd = (args[0] ?? "").Trim().ToLowerInvariant();
-                    if (cmd == "--exit" || cmd == "/exit") { InstanceCmd.Send("exit"); return; }
-                    if (cmd == "--open" || cmd == "/open") { InstanceCmd.Send("open"); return; }
+                    if (cmd == "--exit" || cmd == "/exit")
+                    {
+                        bool ok2 = InstanceCmd.Send("exit");
+                        TryLog(EarlyRoot(), ok2 ? "INFO" : "ERR",
+                            ok2 ? "已发送 exit 命令" : "exit 命令发送失败：另一个实例的管道无响应");
+                        return;
+                    }
+                    if (cmd == "--open" || cmd == "/open")
+                    {
+                        bool ok = InstanceCmd.Send("open");
+                        TryLog(EarlyRoot(), ok ? "INFO" : "ERR",
+                            ok ? "已发送 open 命令" : "open 命令发送失败：另一个实例的管道无响应");
+                        return;
+                    }
                 }
                 // 默认行为：把窗口叫到前台，然后退出
                 IntPtr hwnd = FindWindow(null, "耳机音频自动切换");
@@ -3887,22 +3973,14 @@ class Entry
 
             // 尽早设置：必须在任何 WPF/界面加载之前，
             // 否则策略只对"之后"加载的 DLL 生效，等于没拦住已经注入的。
-            string earlyRoot = Root;
-            if (string.IsNullOrEmpty(earlyRoot))
-            {
-                try { earlyRoot = Path.GetDirectoryName(Application.ExecutablePath); }
-                catch { earlyRoot = AppDomain.CurrentDomain.BaseDirectory; }
-            }
+            string earlyRoot;
+            try { earlyRoot = Path.GetDirectoryName(Application.ExecutablePath); }
+            catch { earlyRoot = AppDomain.CurrentDomain.BaseDirectory; }
             if (ReadSwitch(earlyRoot, "block_inject", true)) ApplyInjectBlock(earlyRoot);
 
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            string root = Root;
-            if (string.IsNullOrEmpty(root))
-            {
-                try { root = Path.GetDirectoryName(Application.ExecutablePath); }
-                catch { root = AppDomain.CurrentDomain.BaseDirectory; }
-            }
+            string root = earlyRoot;
             try
             {
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
