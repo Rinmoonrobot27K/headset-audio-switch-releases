@@ -3700,7 +3700,7 @@ namespace Has
     // MAJOR 架构级变更 / MINOR 新增功能 / PATCH 修 bug
     public static class AppInfo
     {
-        public const string Version = "1.3.34";
+        public const string Version = "1.3.35";
         public const string BuildDate = "2026-12-08";
 
         /// <summary>
@@ -3776,6 +3776,65 @@ class Entry
 
         static Mutex singleInstance;
 
+        // ---- 阻止第三方 DLL 注入（游戏加加等覆盖层）----
+        // PROCESS_MITIGATION_POLICY.ProcessSignaturePolicy = 8
+        // Flags 0x1 = MicrosoftSignedOnly：只允许微软签名的二进制
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool SetProcessMitigationPolicy(int policy, IntPtr buffer, UIntPtr size);
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct MitigationFlags { public uint Flags; }
+
+        /// <summary>
+        /// 只允许微软签名的 DLL 加载，从而拒绝游戏加加/腾讯/NVIDIA 等覆盖层的注入。
+        /// 必须在加载 WPF 之前调用（策略对后续的加载生效）。
+        /// 失败不报错：老系统不支持或已被其它策略锁定，程序照常运行。
+        /// </summary>
+        static void ApplyInjectBlock(string root)
+        {
+            try
+            {
+                var flags = new MitigationFlags { Flags = 0x1 };   // MicrosoftSignedOnly
+                int size = Marshal.SizeOf(typeof(MitigationFlags));
+                IntPtr buf = Marshal.AllocHGlobal(size);
+                try
+                {
+                    Marshal.StructureToPtr(flags, buf, false);
+                    bool ok = SetProcessMitigationPolicy(8, buf, (UIntPtr)size);
+                    int err = Marshal.GetLastWin32Error();
+                    if (ok) TryLog(root, "INFO", "已启用注入拦截：仅允许微软签名 DLL（游戏加加等覆盖层无法注入）");
+                    else TryLog(root, "ERR", "注入拦截设置失败（不影响运行），Win32=" + err);
+                }
+                finally { Marshal.FreeHGlobal(buf); }
+            }
+            catch (Exception ex)
+            {
+                TryLog(root, "ERR", "注入拦截异常（忽略）：" + ex.Message);
+            }
+        }
+
+        /// <summary>从 config.ini 读一个 0/1 开关（此时 App 还没构造，单独读一行）</summary>
+        static bool ReadSwitch(string root, string key, bool fallback)
+        {
+            try
+            {
+                string path = Path.Combine(root, "config.ini");
+                if (!File.Exists(path)) return fallback;
+                foreach (string line in File.ReadAllLines(path, Encoding.UTF8))
+                {
+                    string t = line.Trim();
+                    if (t.Length == 0 || t[0] == '#' || t[0] == ';') continue;
+                    int i = t.IndexOf('=');
+                    if (i <= 0) continue;
+                    if (!t.Substring(0, i).Trim().Equals(key, StringComparison.OrdinalIgnoreCase)) continue;
+                    string v = t.Substring(i + 1).Trim();
+                    return v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase);
+                }
+            }
+            catch { }
+            return fallback;
+        }
+
         [STAThread]
         public static void Main(string[] args)
         {
@@ -3801,6 +3860,17 @@ class Entry
             }
 
             try { SetProcessDPIAware(); } catch { }
+
+            // 尽早设置：必须在任何 WPF/界面加载之前，
+            // 否则策略只对"之后"加载的 DLL 生效，等于没拦住已经注入的。
+            string earlyRoot = Root;
+            if (string.IsNullOrEmpty(earlyRoot))
+            {
+                try { earlyRoot = Path.GetDirectoryName(Application.ExecutablePath); }
+                catch { earlyRoot = AppDomain.CurrentDomain.BaseDirectory; }
+            }
+            if (ReadSwitch(earlyRoot, "block_inject", true)) ApplyInjectBlock(earlyRoot);
+
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             string root = Root;
@@ -3839,9 +3909,14 @@ class Entry
 
         static void TryLog(string root, string msg)
         {
+            TryLog(root, "ERR", msg);
+        }
+
+        static void TryLog(string root, string level, string msg)
+        {
             try
             {
-                string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " [ERR] " + msg + "\r\n";
+                string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " [" + level + "] " + msg + "\r\n";
                 string path = Path.Combine(root, "switch.log");
                 try
                 {

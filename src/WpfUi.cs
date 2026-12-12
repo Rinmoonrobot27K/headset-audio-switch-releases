@@ -2151,6 +2151,13 @@ namespace HeadsetUi
         /// <summary>同步开机自启开关状态（程序读取/修改后调用）</summary>
         public void SetStartupOption(bool enabled)
         {
+            // 可能从命名管道线程（--open）进来，改 WPF 控件前必须切回 UI 线程，
+            // 否则抛"调用线程无法访问此对象"
+            if (!Dispatcher.CheckAccess())
+            {
+                try { Dispatcher.BeginInvoke(new Action(delegate { SetStartupOption(enabled); })); } catch { }
+                return;
+            }
             _suppressStartup = true;
             try
             {

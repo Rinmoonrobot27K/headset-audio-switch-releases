@@ -1,7 +1,7 @@
 {
-  "version": "1.3.34",
+  "version": "1.3.35",
   "exe_url": "https://raw.githubusercontent.com/Rinmoonrobot27K/headset-audio-switch-releases/main/HeadsetAudioSwitch.exe",
-  "notes": "检查更新改为软件内进度读条（状态文字 + 细进度条 + 下载百分比），不再依赖托盘通知；全局异常兜底已加入",
-  "date": "2026-12-12 20:31",
-  "size": 153600
+  "notes": "阻止第三方 DLL 注入：只允许微软签名 DLL 加载，游戏加加/腾讯/NVIDIA 覆盖层无法注入（config.ini 的 block_inject 可关闭）；另修自启开关跨线程异常",
+  "date": "2026-12-12 20:45",
+  "size": 155136
 }
