@@ -3530,6 +3530,11 @@ namespace Has
             {
                 try
                 {
+                    if (!silent && form != null)
+                    {
+                        form.ResetProgress();
+                        form.UpdateProgress("正在检查更新…", -1);
+                    }
                     string json;
                     json = DownloadManifest();
                     string ver = JsonField(json, "version");
@@ -3540,14 +3545,20 @@ namespace Has
                     long.TryParse(sizeStr, out expectSize);
                     if (string.IsNullOrEmpty(ver) || string.IsNullOrEmpty(url))
                     {
-                        if (!silent) Balloon("检查更新失败：版本清单格式不对");
+                        if (!silent && form != null) form.UpdateProgress("检查更新失败：版本清单格式不对", 100);
+                        else if (!silent) Balloon("检查更新失败：版本清单格式不对");
                         return;
                     }
                     if (CompareVersion(ver, AppInfo.Version) <= 0)
                     {
-                        if (!silent) Balloon("已是最新版本 v" + AppInfo.Version);
+                        if (!silent && form != null)
+                            form.UpdateProgress("已是最新版本 v" + AppInfo.Version, 100);
+                        else if (!silent) Balloon("已是最新版本 v" + AppInfo.Version);
                         return;
                     }
+
+                    if (!silent && form != null)
+                        form.UpdateProgress("发现新版本 v" + ver, 100);
                     // 有新版本
                     string text = "发现新版本 v" + ver + "\n\n当前版本：v" + AppInfo.Version
                         + (string.IsNullOrEmpty(notes) ? "" : "\n\n更新内容：\n" + notes)
@@ -3583,7 +3594,8 @@ namespace Has
                 catch (Exception ex)
                 {
                     Log("检查更新失败：" + ex.Message);
-                    if (!silent) Balloon("检查更新失败：无法连接 GitHub\n" + ex.Message);
+                    if (!silent && form != null) form.UpdateProgress("检查更新失败：" + ex.Message, 100);
+                    else if (!silent) Balloon("检查更新失败：无法连接 GitHub\n" + ex.Message);
                 }
             });
             t.IsBackground = true;
@@ -3598,7 +3610,30 @@ namespace Has
                 using (var wc = new System.Net.WebClient())
                 {
                     wc.Headers.Add("User-Agent", "HeadsetAudioSwitch/" + AppInfo.Version);
-                    wc.DownloadFile(url, tmp);
+                    // 异步下载以便报告进度（界面里读条，不依赖系统通知）
+                    if (form != null) form.UpdateProgress("正在下载 v" + ver + " …", 0);
+                    wc.DownloadProgressChanged += delegate(object s2, System.Net.DownloadProgressChangedEventArgs e2)
+                    {
+                        if (form != null)
+                            form.UpdateProgress("正在下载 v" + ver + " … " + e2.ProgressPercentage + "%",
+                                e2.ProgressPercentage);
+                    };
+                    bool failed = false;
+                    Exception downloadError = null;
+                    var done = new System.Threading.ManualResetEvent(false);
+                    wc.DownloadFileCompleted += delegate(object s2, System.ComponentModel.AsyncCompletedEventArgs e2)
+                    {
+                        failed = e2.Error != null || e2.Cancelled;
+                        downloadError = e2.Error;
+                        done.Set();
+                    };
+                    wc.DownloadFileAsync(new Uri(url), tmp);
+                    if (!done.WaitOne(180000))
+                    {
+                        try { wc.CancelAsync(); } catch { }
+                        throw new Exception("下载超时");
+                    }
+                    if (failed) throw (downloadError ?? new Exception("下载被取消"));
                 }
 
                 // 校验大小：网络中断会留下截断的 exe，直接覆盖上去程序就起不来了。
@@ -3607,7 +3642,8 @@ namespace Has
                 if (expectSize > 0 && fi.Length != expectSize)
                 {
                     Log("更新包大小不符：期望 " + expectSize + "，实际 " + fi.Length + "，已放弃");
-                    Balloon("更新包下载不完整，请稍后重试");
+                    if (form != null) form.UpdateProgress("更新包下载不完整，请稍后重试", 100);
+                    else Balloon("更新包下载不完整，请稍后重试");
                     try { System.IO.File.Delete(tmp); } catch { }
                     return;
                 }
@@ -3642,7 +3678,8 @@ namespace Has
                 sb.AppendLine("exit /b 1");
                 System.IO.File.WriteAllText(bat, sb.ToString(), Encoding.Default);
                 Log("已下载 v" + ver + "，准备重启完成更新");
-                Balloon("正在更新到 v" + ver + "，程序即将重启…");
+                if (form != null) form.UpdateProgress("更新已就绪，程序即将重启…", 100);
+                if (form == null) Balloon("正在更新到 v" + ver + "，程序即将重启…");
                 var psi = new System.Diagnostics.ProcessStartInfo(bat);
                 psi.WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden;
                 psi.UseShellExecute = true;
@@ -3653,7 +3690,8 @@ namespace Has
             catch (Exception ex)
             {
                 Log("更新失败：" + ex.Message);
-                Balloon("更新失败：" + ex.Message);
+                if (form != null) form.UpdateProgress("更新失败：" + ex.Message, 100);
+                else Balloon("更新失败：" + ex.Message);
             }
         }
     }
@@ -3662,7 +3700,7 @@ namespace Has
     // MAJOR 架构级变更 / MINOR 新增功能 / PATCH 修 bug
     public static class AppInfo
     {
-        public const string Version = "1.3.33";
+        public const string Version = "1.3.34";
         public const string BuildDate = "2026-12-08";
 
         /// <summary>

@@ -461,6 +461,37 @@ namespace HeadsetUi
     }
 
 
+    /// <summary>细进度条样式：4px 高、圆角、无边框，只有一条填充色</summary>
+    public static class SlimProgress
+    {
+        static W.Style _style;
+
+        public static W.Style Style()
+        {
+            if (_style != null) return _style;
+            string xaml =
+                "<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'" +
+                       " xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='ProgressBar'>" +
+                  "<Setter Property='Template'><Setter.Value>" +
+                    "<ControlTemplate TargetType='ProgressBar'>" +
+                      "<Grid Background='{TemplateBinding Background}' ClipToBounds='True'>" +
+                        "<Border x:Name='PART_Track'/>" +
+                        "<Border x:Name='PART_Indicator' HorizontalAlignment='Left'" +
+                                " Background='{TemplateBinding Foreground}' CornerRadius='2'/>" +
+                      "</Grid>" +
+                    "</ControlTemplate>" +
+                  "</Setter.Value></Setter>" +
+                "</Style>";
+            _style = (W.Style)System.Windows.Markup.XamlReader.Parse(xaml);
+            return _style;
+        }
+
+        public static void Apply(WC.ProgressBar pb)
+        {
+            pb.Style = Style();
+        }
+    }
+
     /// <summary>
     /// 细滚动条样式：只有一根 6px 的圆角竖线，没有箭头按钮和轨道底色。
     /// 系统默认滚动条（带三角箭头、灰槽）放在深色界面里非常突兀。
@@ -1926,6 +1957,26 @@ namespace HeadsetUi
             }));
             i1.Children.Add(btnRow);
 
+            // 检查更新/下载的进度显示（不依赖托盘通知，全部在窗口内呈现）
+            _updateText = Theme.Text("", 12, false, Theme.FgDim);
+            _updateText.Margin = new W.Thickness(0, 12, 0, 0);
+            _updateText.TextWrapping = W.TextWrapping.Wrap;
+            _updateText.Visibility = W.Visibility.Collapsed;
+            i1.Children.Add(_updateText);
+
+            _updateBar = new WC.ProgressBar();
+            _updateBar.Minimum = 0;
+            _updateBar.Maximum = 100;
+            _updateBar.Value = 0;
+            _updateBar.Height = 4;
+            _updateBar.Margin = new W.Thickness(0, 8, 0, 0);
+            _updateBar.Visibility = W.Visibility.Collapsed;
+            _updateBar.BorderThickness = new W.Thickness(0);
+            _updateBar.Background = new WM.SolidColorBrush(Theme.Border);
+            _updateBar.Foreground = new WM.SolidColorBrush(Theme.Accent);
+            SlimProgress.Apply(_updateBar);
+            i1.Children.Add(_updateBar);
+
             c1.Child = i1;
             root.Children.Add(c1);
             return root;
@@ -2027,6 +2078,9 @@ namespace HeadsetUi
         public WC.TextBlock _txtVersion;
         public ToggleSwitch _chkStartup;
         WC.Border _btnApply;
+        WC.TextBlock _updateText;
+        WC.ProgressBar _updateBar;
+        System.Windows.Threading.DispatcherTimer _fakeProgress;
 
         /// <summary>当前自启开关的期望值（点应用/确认时由 App 写入启动文件夹）</summary>
         public bool StartupEnabled { get { return _chkStartup != null && _chkStartup.IsOn; } }
@@ -2183,6 +2237,82 @@ namespace HeadsetUi
         }
 
         bool e_AllowClose;
+
+        /// <summary>
+        /// 在窗口内显示检查更新/下载的进度。
+        /// percent >= 0：确定进度；percent &lt; 0：不确定（缓慢爬升到 90，避免看起来卡住）。
+        /// 不再用托盘气泡，所有反馈都在界面里。
+        /// </summary>
+        public void UpdateProgress(string text, int percent)
+        {
+            if (!Dispatcher.CheckAccess())
+            {
+                try { Dispatcher.BeginInvoke(new Action(delegate { UpdateProgress(text, percent); })); } catch { }
+                return;
+            }
+            if (_updateText == null) return;
+
+            if (!string.IsNullOrEmpty(text))
+            {
+                _updateText.Text = text;
+                _updateText.Visibility = W.Visibility.Visible;
+            }
+
+            if (_updateBar == null) return;
+            if (percent >= 0)
+            {
+                StopFakeProgress();
+                _updateBar.Visibility = W.Visibility.Visible;
+                _updateBar.Value = Math.Max(0, Math.Min(100, percent));
+            }
+            else
+            {
+                _updateBar.Visibility = W.Visibility.Visible;
+                StartFakeProgress();
+            }
+        }
+
+        void StartFakeProgress()
+        {
+            if (_fakeProgress != null) return;
+            if (_updateBar.Value >= 90) _updateBar.Value = 0;
+            _fakeProgress = new System.Windows.Threading.DispatcherTimer();
+            _fakeProgress.Interval = TimeSpan.FromMilliseconds(120);
+            _fakeProgress.Tick += delegate
+            {
+                if (_updateBar == null) return;
+                if (_updateBar.Value < 90) _updateBar.Value += 2;
+            };
+            _fakeProgress.Start();
+        }
+
+        void StopFakeProgress()
+        {
+            if (_fakeProgress == null) return;
+            _fakeProgress.Stop();
+            _fakeProgress = null;
+        }
+
+        /// <summary>收起进度区（下次检查前清场）</summary>
+        public void ResetProgress()
+        {
+            if (!Dispatcher.CheckAccess())
+            {
+                try { Dispatcher.BeginInvoke(new Action(ResetProgress)); } catch { }
+                return;
+            }
+            StopFakeProgress();
+            if (_updateText != null)
+            {
+                _updateText.Text = "";
+                _updateText.Visibility = W.Visibility.Collapsed;
+            }
+            if (_updateBar != null)
+            {
+                _updateBar.Value = 0;
+                _updateBar.Visibility = W.Visibility.Collapsed;
+            }
+        }
 
         /// <summary>启动文件夹里是否有本程序的快捷方式（自启的真实状态）</summary>
         static bool StartupShortcutExists()
