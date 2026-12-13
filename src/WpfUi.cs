@@ -171,8 +171,8 @@ namespace HeadsetUi
             get { try { return new System.Windows.Interop.WindowInteropHelper(this).Handle; } catch { return IntPtr.Zero; } }
         }
 
-        /// <summary>WinForms 的 Visible（WPF 叫 IsVisible，且 Set 走 Show/Hide）</summary>
-        public new bool Visible
+        /// <summary>WinForms 风格的 Visible（WPF 叫 IsVisible，且 Set 走 Show/Hide）</summary>
+        public bool Visible
         {
             get { return IsVisible; }
             set { if (value) Show(); else Hide(); }
