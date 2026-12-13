@@ -2754,7 +2754,7 @@ namespace Has
     // MAJOR 架构级变更 / MINOR 新增功能 / PATCH 修 bug
     public static class AppInfo
     {
-        public const string Version = "1.3.41";
+        public const string Version = "1.3.42";
         public const string BuildDate = "2026-12-08";
 
         /// <summary>
@@ -2834,6 +2834,23 @@ class Entry
         // Flags 0x1 = MicrosoftSignedOnly：只允许微软签名的二进制
         [DllImport("kernel32.dll", SetLastError = true)]
         static extern bool SetProcessMitigationPolicy(int policy, IntPtr buffer, UIntPtr size);
+
+        // 进程级错误模式：抑制系统弹框。
+        // 启用签名策略后，第三方注入（NVIDIA nvspcap64.dll、腾讯 tsbx.dll 等）
+        // 会被拒绝加载，Windows 加载器默认会弹"损坏的映像"对话框（0xc0000428）。
+        // 这些注入本来就是我们主动拦的，不该用系统弹框打扰用户。
+        [DllImport("kernel32.dll")]
+        static extern uint SetErrorMode(uint uMode);
+
+        const uint SEM_FAILCRITICALERRORS = 0x0001;
+        const uint SEM_NOGPFAULTERRORBOX  = 0x0002;
+        const uint SEM_NOOPENFILEERRORBOX = 0x8000;
+
+        static void SilenceSystemErrorBoxes()
+        {
+            try { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX); }
+            catch { }
+        }
 
         [StructLayout(LayoutKind.Sequential)]
         struct MitigationFlags { public uint Flags; }
@@ -2937,6 +2954,8 @@ class Entry
             string earlyRoot;
             try { earlyRoot = Path.GetDirectoryName(Application.ExecutablePath); }
             catch { earlyRoot = AppDomain.CurrentDomain.BaseDirectory; }
+            // 先压掉系统错误框：拦注入会让加载失败的第三方 DLL 触发系统弹窗
+            SilenceSystemErrorBoxes();
             if (ReadSwitch(earlyRoot, "block_inject", true)) ApplyInjectBlock(earlyRoot);
 
             Application.EnableVisualStyles();

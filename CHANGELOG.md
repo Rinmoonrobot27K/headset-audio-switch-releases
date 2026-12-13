@@ -8,6 +8,18 @@
 
 ---
 
+## v1.3.42 — 2026-12-13
+
+### 修复
+- **启用注入拦截后会弹「损坏的映像」系统对话框**：
+  签名策略拒绝 NVIDIA nvspcap64.dll（或其它覆盖层）加载时，Windows 加载器会弹
+  0xc0000428 的硬错误框，标题却是本程序名，看起来像程序损坏。
+  -> 启动最早期调用 SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX |
+  SEM_NOOPENFILEERRORBOX)，注入依然被拦，但系统不再弹框。
+  注意这是「静默失败」：被拦的覆盖层（NVIDIA 录屏、腾讯 tsbx）功能会失效但不报错。
+
+---
+
 ## v1.3.41 — 2026-12-13
 
 ### 移除
