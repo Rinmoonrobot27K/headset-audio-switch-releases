@@ -35,11 +35,33 @@ namespace HeadsetUi
         static System.Windows.Forms.Timer _pump;
         static readonly object _lock = new object();
 
+        /// <summary>
+        /// 是否使用 WPF 软件渲染。
+        /// 目的：游戏加加按"进程是否拉起 D3D 渲染设备"判定游戏，一旦判定就注入 SDK 并显示监控。
+        /// 走软件渲染可以不创建 D3D 设备，从源头避开这种误判，且不影响 NVIDIA 等覆盖层。
+        /// </summary>
+        public static bool SoftwareRender = false;
+
         public static void Init()
         {
             lock (_lock)
             {
                 if (_app != null) return;
+
+                // 必须在任何窗口创建之前设置，否则渲染管线已经按硬件模式初始化了
+                if (SoftwareRender)
+                {
+                    try
+                    {
+                        W.Media.RenderOptions.ProcessRenderMode =
+                            System.Windows.Interop.RenderMode.SoftwareOnly;
+                        if (Logger != null) Logger("已启用软件渲染（规避游戏加加对 D3D 的误判）");
+                    }
+                    catch (Exception ex)
+                    {
+                        if (Logger != null) Logger("设置软件渲染失败（忽略）：" + ex.Message);
+                    }
+                }
                 _app = new W.Application();
                 _app.ShutdownMode = W.ShutdownMode.OnExplicitShutdown;
 

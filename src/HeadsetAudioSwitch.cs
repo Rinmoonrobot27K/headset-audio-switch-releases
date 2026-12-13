@@ -45,10 +45,21 @@ namespace Has
         // 通话时是否保护麦克风：开启后检测到有人用麦克风就跳过切换。
         // 实测 oopz 通话中切麦克风已不会中断声音，默认关闭
         public bool MicGuard = false;
-        /// <summary>仅允许微软签名 DLL 加载（阻止游戏加加等覆盖层注入），默认开启</summary>
-        public bool BlockInject = true;
+        /// <summary>
+        /// 仅允许微软签名 DLL 加载。默认关闭——它会连带拦掉 NVIDIA 覆盖层，
+        /// 导致系统弹"损坏的映像"。现在改用软件渲染（render_sw）解决监控显示问题，
+        /// 这个作为备用手段保留，只在软件渲染对某些环境无效时手动开启。
+        /// </summary>
+        public bool BlockInject = false;
         /// <summary>切换模式：0=自动跟随 1=固定耳机组 2=固定音响组（重启后恢复）</summary>
         public int Mode = 0;
+        /// <summary>
+        /// 用软件渲染代替 D3D，默认开启。
+        /// 实测依据：硬件渲染时游戏加加会加载 GPP64.dll + shade64.dll 并画出 OSD；
+        /// 软件渲染下 shade64 拿不到 D3D 上下文、画不出来，监控不再出现，
+        /// 同时完全不影响 NVIDIA 覆盖层（对比签名拦截会触发"损坏的映像"弹框）。
+        /// </summary>
+        public bool RenderSoftware = true;
 
         // 见过的设备清单（含当前不在线的）：这样接收器被拔掉时，
         // 下拉框里仍能看到耳机/耳机麦的选项，而不是只剩在线的 Realtek
@@ -105,6 +116,7 @@ namespace Has
             if (kv.ContainsKey("mic_guard")) MicGuard = kv["mic_guard"] == "1";
             if (kv.ContainsKey("block_inject")) BlockInject = kv["block_inject"] != "0";
             if (kv.ContainsKey("mode")) { int mv; if (int.TryParse(kv["mode"], out mv) && mv >= 0 && mv <= 2) Mode = mv; }
+            if (kv.ContainsKey("render_sw")) RenderSoftware = kv["render_sw"] != "0";
             LoadKnown("devices_play.txt", KnownPlay);
             LoadKnown("devices_mic.txt", KnownMic);
             if (kv.ContainsKey("roles"))
@@ -155,6 +167,7 @@ namespace Has
             sb.AppendLine("mic_guard=" + (MicGuard ? "1" : "0"));
             sb.AppendLine("block_inject=" + (BlockInject ? "1" : "0"));
             sb.AppendLine("mode=" + Mode);
+            sb.AppendLine("render_sw=" + (RenderSoftware ? "1" : "0"));
             sb.AppendLine("roles=" + string.Join(",", Roles));
             sb.AppendLine("fingerprint=" + (Fingerprint ?? ""));
             // 原子写：先写临时文件再替换。
@@ -1598,11 +1611,15 @@ namespace Has
             try
             {
                 string cfgFile = Path.Combine(root, "config.ini");
-                if (File.Exists(cfgFile)
-                    && File.ReadAllText(cfgFile, Encoding.UTF8).IndexOf("block_inject", StringComparison.Ordinal) < 0)
+                if (File.Exists(cfgFile))
                 {
-                    cfg.Save();
-                    Log("配置已补写 block_inject（注入拦截开关）");
+                    string cur = File.ReadAllText(cfgFile, Encoding.UTF8);
+                    if (cur.IndexOf("render_sw", StringComparison.Ordinal) < 0
+                        || cur.IndexOf("block_inject", StringComparison.Ordinal) < 0)
+                    {
+                        cfg.Save();
+                        Log("配置已补写新增开关（render_sw / block_inject）");
+                    }
                 }
             }
             catch { }
@@ -1642,6 +1659,8 @@ namespace Has
 
             HeadsetUi.WpfHost.Logger = Log;
             HeadsetUi.WpfMini.Logger = Log;
+            // render_sw=1 时走软件渲染：不创建 D3D 设备，规避游戏加加把本程序误判为游戏
+            HeadsetUi.WpfHost.SoftwareRender = cfg.RenderSoftware;
             HeadsetUi.WpfHost.Init();
             form = new HeadsetUi.WpfMain();
             form.OnSave = delegate { if (SaveFromForm()) form.MarkClean(); };
@@ -2754,7 +2773,7 @@ namespace Has
     // MAJOR 架构级变更 / MINOR 新增功能 / PATCH 修 bug
     public static class AppInfo
     {
-        public const string Version = "1.3.42";
+        public const string Version = "1.3.43";
         public const string BuildDate = "2026-12-08";
 
         /// <summary>
@@ -2956,7 +2975,9 @@ class Entry
             catch { earlyRoot = AppDomain.CurrentDomain.BaseDirectory; }
             // 先压掉系统错误框：拦注入会让加载失败的第三方 DLL 触发系统弹窗
             SilenceSystemErrorBoxes();
-            if (ReadSwitch(earlyRoot, "block_inject", true)) ApplyInjectBlock(earlyRoot);
+            // 默认不拦：签名策略会连带拒绝 NVIDIA 覆盖层并触发系统弹框，
+            // 现在由 render_sw（软件渲染）负责不让监控显示出来
+            if (ReadSwitch(earlyRoot, "block_inject", false)) ApplyInjectBlock(earlyRoot);
 
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
