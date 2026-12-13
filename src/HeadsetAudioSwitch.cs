@@ -149,7 +149,19 @@ namespace Has
 
         static string Nz(string s) { return string.IsNullOrEmpty(s) ? null : s; }
 
+        // Save 可能同时被 UI 线程（点应用）和后台线程（切换模式）调用。
+        // 两者共用同一个 config.ini.tmp，不加锁会互相覆盖或抛"文件被占用"。
+        static readonly object saveLock = new object();
+
         public void Save()
+        {
+            lock (saveLock)
+            {
+                SaveCore();
+            }
+        }
+
+        void SaveCore()
         {
             var sb = new StringBuilder();
             sb.AppendLine("# HeadsetAudioSwitch config");
@@ -1650,6 +1662,36 @@ namespace Has
             }
             catch (Exception ex) { Log("注册电源事件失败（忽略）：" + ex.Message); }
 
+            // 自检：软件渲染若在某些环境失效，shade64（OSD 叠加模块）仍会注入。
+            // 这时日志里留一条明确线索，用户可把 block_inject 设为 1 作为备用手段。
+            try
+            {
+                var chk = new System.Windows.Forms.Timer();
+                chk.Interval = 30000;
+                chk.Tick += delegate
+                {
+                    chk.Stop();
+                    chk.Dispose();
+                    try
+                    {
+                        bool hasShade = false;
+                        foreach (System.Diagnostics.ProcessModule m in System.Diagnostics.Process.GetCurrentProcess().Modules)
+                        {
+                            string n = m.ModuleName ?? "";
+                            if (n.StartsWith("shade", StringComparison.OrdinalIgnoreCase)) { hasShade = true; break; }
+                        }
+                        if (hasShade)
+                            Log("警告：游戏加加 OSD 模块（shade64）已注入，说明软件渲染未能阻止监控显示；"
+                                + "可把 config.ini 的 block_inject 改为 1 作为备用拦截（代价是 NVIDIA 覆盖层会被拦）");
+                        else if (cfg.RenderSoftware)
+                            Log("自检通过：软件渲染生效，未检测到游戏加加 OSD 模块");
+                    }
+                    catch { }
+                };
+                chk.Start();
+            }
+            catch { }
+
             workerThread = new Thread(worker.Run);
             workerThread.IsBackground = true;
             workerThread.Start();
@@ -2773,7 +2815,7 @@ namespace Has
     // MAJOR 架构级变更 / MINOR 新增功能 / PATCH 修 bug
     public static class AppInfo
     {
-        public const string Version = "1.3.43";
+        public const string Version = "1.3.44";
         public const string BuildDate = "2026-12-08";
 
         /// <summary>
