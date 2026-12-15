@@ -8,6 +8,17 @@
 
 ---
 
+## v1.3.52 — 2026-12-15
+
+### 修复
+- **更新包下载只有单一源**：manifest 的 exe_url 指向 raw.githubusercontent.com（历史上超时过），
+  失败就没有退路。→ 新增 `DownloadUpdatePackage`：先试 exe_url，失败自动改试
+  GitHub Release 资产地址（github.com -> release-assets，实测可达、200），
+  逐个校验大小；手动更新与静默更新共用。
+- 顺带统一了手动/静默两处下载代码（原先各写一份 WebClient 逻辑）。
+
+---
+
 ## v1.3.51 — 2026-12-15
 
 ### 修复

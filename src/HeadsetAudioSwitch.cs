@@ -2913,47 +2913,10 @@ namespace Has
             catch (Exception ex) { Log("静默更新创建目录失败：" + ex.Message); return; }
 
             string tmp = pendingExe + ".dl";
-            bool dlFailed = false;
-            Exception dlError = null;
-            try
+            string derr2;
+            if (!DownloadUpdatePackage(url, ver, tmp, expectSize, null, out derr2))
             {
-                using (var wc = new System.Net.WebClient())
-                {
-                    wc.Headers.Add("User-Agent", "HeadsetAudioSwitch/" + AppInfo.Version);
-                    var done = new ManualResetEvent(false);
-                    wc.DownloadFileCompleted += delegate(object s2, System.ComponentModel.AsyncCompletedEventArgs e2)
-                    {
-                        dlFailed = e2.Error != null || e2.Cancelled;
-                        dlError = e2.Error;
-                        done.Set();
-                    };
-                    wc.DownloadFileAsync(new Uri(url), tmp);
-                    if (!done.WaitOne(180000))
-                    {
-                        try { wc.CancelAsync(); } catch { }
-                        Log("静默更新：下载超时，放弃本次（下次重试）");
-                        try { File.Delete(tmp); } catch { }
-                        return;
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Log("静默更新：下载异常 " + ex.Message);
-                try { File.Delete(tmp); } catch { }
-                return;
-            }
-            if (dlFailed)
-            {
-                Log("静默更新：下载失败 " + (dlError != null ? dlError.Message : "已取消"));
-                try { File.Delete(tmp); } catch { }
-                return;
-            }
-
-            var fi = new FileInfo(tmp);
-            if (expectSize > 0 && fi.Length != expectSize)
-            {
-                Log("静默更新：包大小不符（期望 " + expectSize + "，实际 " + fi.Length + "），放弃");
+                Log("静默更新：下载失败 " + derr2 + "（下次重试）");
                 try { File.Delete(tmp); } catch { }
                 return;
             }
@@ -2971,51 +2934,96 @@ namespace Has
             }
         }
 
+        /// <summary>
+        /// 下载更新包（多源）：先 manifest 的 exe_url（raw），失败再试 GitHub Release 资产地址
+        /// （github.com -> release-assets，实测可达性比 raw 域稳）。校验大小，防截断 exe 被覆盖。
+        /// </summary>
+        static bool DownloadUpdatePackage(string url, string ver, string dest, long expectSize,
+            System.Net.DownloadProgressChangedEventHandler onProgress, out string err)
+        {
+            err = null;
+            var candidates = new List<string>();
+            if (!string.IsNullOrEmpty(url)) candidates.Add(url);
+            if (!string.IsNullOrEmpty(ver))
+            {
+                string clean = ver.Trim().TrimStart('v', 'V');
+                if (clean.Length > 0)
+                {
+                    string rel = "https://github.com/Rinmoonrobot27K/headset-audio-switch-releases/releases/download/v"
+                        + clean + "/HeadsetAudioSwitch.exe";
+                    if (!candidates.Contains(rel)) candidates.Add(rel);
+                }
+            }
+            if (candidates.Count == 0) { err = "没有下载地址"; return false; }
+
+            foreach (string u in candidates)
+            {
+                try { if (File.Exists(dest)) File.Delete(dest); } catch { }
+                bool failed = false;
+                Exception derr = null;
+                try
+                {
+                    using (var wc = new System.Net.WebClient())
+                    {
+                        wc.Headers.Add("User-Agent", "HeadsetAudioSwitch/" + AppInfo.Version);
+                        if (onProgress != null) wc.DownloadProgressChanged += onProgress;
+                        var done = new ManualResetEvent(false);
+                        wc.DownloadFileCompleted += delegate(object s2, System.ComponentModel.AsyncCompletedEventArgs e2)
+                        {
+                            failed = e2.Error != null || e2.Cancelled;
+                            derr = e2.Error;
+                            done.Set();
+                        };
+                        wc.DownloadFileAsync(new Uri(u), dest);
+                        if (!done.WaitOne(180000))
+                        {
+                            try { wc.CancelAsync(); } catch { }
+                            failed = true;
+                            derr = new Exception("下载超时");
+                        }
+                    }
+                }
+                catch (Exception ex) { failed = true; derr = ex; }
+                if (failed)
+                {
+                    err = derr != null ? derr.Message : "下载失败/取消";
+                    continue;
+                }
+                long len = 0;
+                try { len = new FileInfo(dest).Length; } catch { }
+                if (expectSize > 0 && len != expectSize)
+                {
+                    err = "大小不符（期望 " + expectSize + "，实际 " + len + "）";
+                    continue;
+                }
+                err = null;
+                return true;
+            }
+            return false;
+        }
+
         void ApplyUpdate(string url, string ver, long expectSize)
         {
             try
             {
                 string tmp = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "HeadsetAudioSwitch_update.exe");
-                using (var wc = new System.Net.WebClient())
+                // 多源：manifest 的 exe_url（raw）失败时自动尝试 GitHub Release 资产地址
+                if (form != null) form.UpdateProgress("正在下载 v" + ver + " …", 0);
+                System.Net.DownloadProgressChangedEventHandler prog = delegate(object s2, System.Net.DownloadProgressChangedEventArgs e2)
                 {
-                    wc.Headers.Add("User-Agent", "HeadsetAudioSwitch/" + AppInfo.Version);
-                    // 异步下载以便报告进度（界面里读条，不依赖系统通知）
-                    if (form != null) form.UpdateProgress("正在下载 v" + ver + " …", 0);
-                    wc.DownloadProgressChanged += delegate(object s2, System.Net.DownloadProgressChangedEventArgs e2)
+                    if (form != null)
                     {
-                        if (form != null)
-                        {
-                            form.UpdateProgress("正在下载 v" + ver + " … " + e2.ProgressPercentage + "%",
-                                e2.ProgressPercentage);
-                            form.SetUpdateBannerText("正在下载 v" + ver + " … " + e2.ProgressPercentage + "%");
-                        }
-                    };
-                    bool failed = false;
-                    Exception downloadError = null;
-                    var done = new System.Threading.ManualResetEvent(false);
-                    wc.DownloadFileCompleted += delegate(object s2, System.ComponentModel.AsyncCompletedEventArgs e2)
-                    {
-                        failed = e2.Error != null || e2.Cancelled;
-                        downloadError = e2.Error;
-                        done.Set();
-                    };
-                    wc.DownloadFileAsync(new Uri(url), tmp);
-                    if (!done.WaitOne(180000))
-                    {
-                        try { wc.CancelAsync(); } catch { }
-                        throw new Exception("下载超时");
+                        form.UpdateProgress("正在下载 v" + ver + " … " + e2.ProgressPercentage + "%",
+                            e2.ProgressPercentage);
+                        form.SetUpdateBannerText("正在下载 v" + ver + " … " + e2.ProgressPercentage + "%");
                     }
-                    if (failed) throw (downloadError ?? new Exception("下载被取消"));
-                }
-
-                // 校验大小：网络中断会留下截断的 exe，直接覆盖上去程序就起不来了。
-                // 清单里带 size 就是为了这一步。
-                var fi = new System.IO.FileInfo(tmp);
-                if (expectSize > 0 && fi.Length != expectSize)
+                };
+                string derr;
+                if (!DownloadUpdatePackage(url, ver, tmp, expectSize, prog, out derr))
                 {
-                    Log("更新包大小不符：期望 " + expectSize + "，实际 " + fi.Length + "，已放弃");
-                    if (form != null) form.UpdateProgress("更新包下载不完整，请稍后重试", 100);
-                    else Balloon("更新包下载不完整，请稍后重试");
+                    Log("更新包下载失败：" + derr);
+                    if (form != null) form.UpdateProgress("更新包下载失败：" + derr, 100);
+                    else Balloon("更新包下载失败：" + derr);
                     try { System.IO.File.Delete(tmp); } catch { }
                     return;
                 }
@@ -3070,7 +3078,7 @@ namespace Has
     // MAJOR 架构级变更 / MINOR 新增功能 / PATCH 修 bug
     public static class AppInfo
     {
-        public const string Version = "1.3.51";
+        public const string Version = "1.3.52";
         public const string BuildDate = "2026-12-08";
 
         /// <summary>
