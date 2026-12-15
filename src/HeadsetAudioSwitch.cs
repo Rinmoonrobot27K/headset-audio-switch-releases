@@ -2627,6 +2627,18 @@ namespace Has
         /// 带超时的 HTTP GET。WebClient 没有超时设置，默认单源 100 秒，
         /// 两个源卡满就是 200 秒——用户点「检查更新」后进度条能一直停在 90% 看着像卡死。
         /// </summary>
+        /// <summary>跟随重定向，返回最终 URL（不读 body；用于 releases/latest -> /releases/tag/xxx）</summary>
+        static string GetFinalUrl(string url, int timeoutMs)
+        {
+            var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
+            req.Method = "GET";
+            req.UserAgent = "HeadsetAudioSwitch/" + AppInfo.Version;
+            req.Timeout = timeoutMs;
+            req.AllowAutoRedirect = true;
+            using (var resp = (System.Net.HttpWebResponse)req.GetResponse())
+                return resp.ResponseUri != null ? resp.ResponseUri.AbsoluteUri : null;
+        }
+
         static string HttpGetText(string url, int timeoutMs)
         {
             var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
@@ -2650,10 +2662,13 @@ namespace Has
             // 而 @v1.3.49 这种具体 tag 立即可取。
             try
             {
-                string rel = HttpGetText(
-                    "https://api.github.com/repos/Rinmoonrobot27K/headset-audio-switch-releases/releases/latest", 8000);
-                string tag = JsonField(rel, "tag_name");
-                if (!string.IsNullOrEmpty(tag))
+                // releases/latest 会 302 到 /releases/tag/vX.Y.Z —— 最终 URL 里就是最新 tag。
+                // github.com 可达性比 api.github.com 好（后者匿名 60 次/小时会 403）。
+                string finalUrl = GetFinalUrl(
+                    "https://github.com/Rinmoonrobot27K/headset-audio-switch-releases/releases/latest", 8000);
+                int ti = finalUrl != null ? finalUrl.LastIndexOf("/tag/", StringComparison.OrdinalIgnoreCase) : -1;
+                string tag = ti >= 0 ? finalUrl.Substring(ti + 5).TrimEnd('/') : null;
+                if (!string.IsNullOrEmpty(tag) && tag.IndexOf('/') < 0 && tag.IndexOf('?') < 0)
                 {
                     string byTag = HttpGetText(
                         "https://cdn.jsdelivr.net/gh/Rinmoonrobot27K/headset-audio-switch-releases@" + tag + "/version.json", 8000);
@@ -2661,7 +2676,7 @@ namespace Has
                     if (!string.IsNullOrEmpty(v)) return byTag;
                 }
             }
-            catch { }   // API 限流/不可达 -> 走原路径
+            catch { }   // 不可达 -> 走原路径
 
             string best = null, bestVer = null;
             Exception last = null;
@@ -3055,7 +3070,7 @@ namespace Has
     // MAJOR 架构级变更 / MINOR 新增功能 / PATCH 修 bug
     public static class AppInfo
     {
-        public const string Version = "1.3.50";
+        public const string Version = "1.3.51";
         public const string BuildDate = "2026-12-08";
 
         /// <summary>

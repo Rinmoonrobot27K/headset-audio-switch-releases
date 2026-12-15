@@ -8,6 +8,16 @@
 
 ---
 
+## v1.3.51 — 2026-12-15
+
+### 修复
+- **更新检查快捷路径改用 302 最终 URL**：v1.3.50 先用 api.github.com（匿名 60 次/小时，
+  实测已 403 限流且偶发 SSL 中断）；改为请求 `releases/latest`，跟随 302 到 `/releases/tag/vX`，
+  从最终 URL 提取 tag -> 按 `@tag` 取 jsDelivr 清单（具体 tag 无长缓存）。
+  github.com 可达性明显好于 api.github.com 与 raw.githubusercontent.com。
+
+---
+
 ## v1.3.50 — 2026-12-15
 
 ### 修复
