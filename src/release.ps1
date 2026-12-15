@@ -157,6 +157,17 @@ foreach ($repo in $Repos) {
     }
 }
 
+# 刷新 jsDelivr 缓存：它把 @main 引用缓存很久（实测发版后还返回旧版本），
+# 客户端更新检查（主源就是 jsDelivr）要等缓存自然过期才看得到新版本。
+# purge 接口调用后立即生效。
+try {
+    $purge = "https://purge.jsdelivr.net/gh/Rinmoonrobot27K/headset-audio-switch-releases@main/version.json"
+    $r = Invoke-RestMethod -Uri $purge -TimeoutSec 30 -Headers @{ 'User-Agent' = 'HeadsetAudioSwitch-release' }
+    if ($r.status -eq 'finished') { Write-Host "已刷新 jsDelivr 缓存" -ForegroundColor Green }
+    else { Write-Host ("jsDelivr purge 状态: " + $r.status) -ForegroundColor Yellow }
+}
+catch { Write-Host ("jsDelivr purge 失败（可忽略，缓存会自然过期）: " + $_.Exception.Message) -ForegroundColor Yellow }
+
 Write-Host ""
 if ($failed -eq 0) {
     Write-Host ("全部完成：" + $Tag + " 已在 " + $Repos.Count + " 个仓库发布") -ForegroundColor Green
