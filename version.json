@@ -1,7 +1,7 @@
 {
-  "version": "1.3.46",
+  "version": "1.3.48",
   "exe_url": "https://raw.githubusercontent.com/Rinmoonrobot27K/headset-audio-switch-releases/main/HeadsetAudioSwitch.exe",
-  "notes": "检查更新防重入（连点只跑一次，按钮置灰反馈）+ 修复长时间卡住（单源 12 秒超时）；含软件渲染规避游戏加加监控（NVIDIA 覆盖层正常）",
-  "date": "2026-12-15 17:28",
-  "size": 139776
+  "notes": "新增「后台自动更新」开关（默认关）：开启则静默更新；关闭则启动检查一次，主窗口顶部显示可关闭的更新提示条。",
+  "date": "2026-12-15 17:56",
+  "size": 147456
 }

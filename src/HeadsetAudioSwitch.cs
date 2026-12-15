@@ -61,6 +61,17 @@ namespace Has
         /// </summary>
         public bool RenderSoftware = true;
 
+        /// <summary>配置结构版本：迁移逻辑按它逐级升级，见 Migrate</summary>
+        public int Schema = 1;
+        public const int CurrentSchema = 2;
+        /// <summary>
+        /// 后台自动更新开关（默认关，由用户决定）。
+        /// 开：静默下载，下次启动自动应用；关：启动只检查一次，主窗口顶部显示提示条由用户点更新。
+        /// </summary>
+        public bool AutoUpdate = false;
+        /// <summary>本次 Load 发生了 schema 升级，需要把新结构写回文件</summary>
+        public bool Migrated;
+
         // 见过的设备清单（含当前不在线的）：这样接收器被拔掉时，
         // 下拉框里仍能看到耳机/耳机麦的选项，而不是只剩在线的 Realtek
         public List<Device> KnownPlay = new List<Device>();
@@ -117,6 +128,8 @@ namespace Has
             if (kv.ContainsKey("block_inject")) BlockInject = kv["block_inject"] != "0";
             if (kv.ContainsKey("mode")) { int mv; if (int.TryParse(kv["mode"], out mv) && mv >= 0 && mv <= 2) Mode = mv; }
             if (kv.ContainsKey("render_sw")) RenderSoftware = kv["render_sw"] != "0";
+            if (kv.ContainsKey("schema")) { int sv; if (int.TryParse(kv["schema"], out sv) && sv >= 1) Schema = sv; }
+            if (kv.ContainsKey("auto_update")) AutoUpdate = kv["auto_update"] != "0";
             LoadKnown("devices_play.txt", KnownPlay);
             LoadKnown("devices_mic.txt", KnownMic);
             if (kv.ContainsKey("roles"))
@@ -145,6 +158,30 @@ namespace Has
             // 轮询间隔必须有下限：配成 0 会变成无间隔紧循环，直接把 CPU 打满
             if (PollMs < 200) PollMs = 300;
             if (PollMs > 5000) PollMs = 5000;
+
+            Migrate(kv);
+        }
+
+        /// <summary>
+        /// 配置结构迁移：从读到的 Schema 逐级升到 CurrentSchema。
+        /// 每条迁移只做“旧版本读到后需要纠正/补齐的事”，之后追加 if (Schema < N)。
+        /// </summary>
+        void Migrate(Dictionary<string, string> kv)
+        {
+            Migrated = false;
+            // v1 -> v2（2026-12-13）：
+            //   render_sw 新增（默认 1）；block_inject 语义变更（默认 0，签名拦截降级为备用）；
+            //   mode 新增（默认 0）。字段默认值已体现，这里只处理“老文件缺键”的情况。
+            if (Schema < 2)
+            {
+                if (!kv.ContainsKey("render_sw")) RenderSoftware = true;
+                if (!kv.ContainsKey("block_inject")) BlockInject = false;
+                if (!kv.ContainsKey("mode")) Mode = 0;
+                if (!kv.ContainsKey("auto_update")) AutoUpdate = false;   // 默认关：由用户决定
+                Schema = 2;
+                Migrated = true;
+            }
+            // 未来版本在这里追加：if (Schema < 3) { ...; Schema = 3; }
         }
 
         static string Nz(string s) { return string.IsNullOrEmpty(s) ? null : s; }
@@ -165,6 +202,7 @@ namespace Has
         {
             var sb = new StringBuilder();
             sb.AppendLine("# HeadsetAudioSwitch config");
+            sb.AppendLine("schema=" + CurrentSchema);
             sb.AppendLine("headset_id=" + (HeadsetId ?? ""));
             sb.AppendLine("headset_name=" + (HeadsetName ?? ""));
             sb.AppendLine("speaker_id=" + (SpeakerId ?? ""));
@@ -180,6 +218,7 @@ namespace Has
             sb.AppendLine("block_inject=" + (BlockInject ? "1" : "0"));
             sb.AppendLine("mode=" + Mode);
             sb.AppendLine("render_sw=" + (RenderSoftware ? "1" : "0"));
+            sb.AppendLine("auto_update=" + (AutoUpdate ? "1" : "0"));
             sb.AppendLine("roles=" + string.Join(",", Roles));
             sb.AppendLine("fingerprint=" + (Fingerprint ?? ""));
             // 原子写：先写临时文件再替换。
@@ -1618,20 +1657,13 @@ namespace Has
             AppInfo.Root = root;
             cfg = new Config(root);
             cfg.Load();
-            // 配置迁移：老版本的 config.ini 没有 block_inject 这一行，
-            // 用户想在出问题时关掉注入拦截会找不到入口。缺就补写一次。
+            // 配置迁移：Load/Migrate 已完成字段级升级，这里把新结构写回文件一次
             try
             {
-                string cfgFile = Path.Combine(root, "config.ini");
-                if (File.Exists(cfgFile))
+                if (cfg.Migrated)
                 {
-                    string cur = File.ReadAllText(cfgFile, Encoding.UTF8);
-                    if (cur.IndexOf("render_sw", StringComparison.Ordinal) < 0
-                        || cur.IndexOf("block_inject", StringComparison.Ordinal) < 0)
-                    {
-                        cfg.Save();
-                        Log("配置已补写新增开关（render_sw / block_inject）");
-                    }
+                    cfg.Save();
+                    Log("配置已升级到 schema " + Config.CurrentSchema + "（并补写新增项）");
                 }
             }
             catch { }
@@ -1695,6 +1727,11 @@ namespace Has
             workerThread = new Thread(worker.Run);
             workerThread.IsBackground = true;
             workerThread.Start();
+
+            // 自动更新循环：启动 60 秒后跑第一次。
+            // 开启（cfg.AutoUpdate）：静默下载 → 下次启动应用；
+            // 关闭：启动只检查一次 → 主窗口提示条（更新内容 + 立即更新按钮）。
+            StartAutoUpdateLoop();
 
             devices = Audio.EnumDevices(false);
             List<Device> mics = Audio.EnumDevices(true);
@@ -2017,6 +2054,8 @@ namespace Has
                 }
                 FlushLog();          // 打开就出内容，不用等下一次 200ms
                 StartOsdGuard();
+                // 有已检查到的新版本 → 叠加更新提示条
+                if (offerVer != null && !bannerDismissed) ShowOfferBanner();
             }
             catch (Exception ex) { Log("显示主窗口异常：" + ex); }
         }
@@ -2230,6 +2269,7 @@ namespace Has
             // poll_ms 不再由界面维护：保留 config.ini 里的原值（默认 500），
             // 用户想改只能编辑配置文件
             cfg.SyncOnStart = form.SyncOnStart;
+            cfg.AutoUpdate = form.AutoUpdateEnabled;
             cfg.MicGuard = form.MicGuardEnabled;
             cfg.Roles = form.Roles;
             // 开机自启和所有设置一样，点「应用/确认」才写入启动文件夹。
@@ -2630,7 +2670,7 @@ namespace Has
         }
 
         // 逐段比较 1.2.3 形式，返回 a-b
-        static int CompareVersion(string a, string b)
+        internal static int CompareVersion(string a, string b)
         {
             string[] pa = (a ?? "0").Split('.'), pb = (b ?? "0").Split('.');
             int n = Math.Max(pa.Length, pb.Length);
@@ -2745,6 +2785,158 @@ namespace Has
             t.Start();
         }
 
+        // ================= 静默自动更新 =================
+        // 流程：后台静默检查 → 有新版就下载到 <root>\update\pending.exe
+        //      → 下次启动时由 Entry.Main 最早期完成替换（用户完全无感）。
+        // 与手动「检查更新」的区别：不弹窗、不气泡、不打断；失败下次重试。
+
+        void StartAutoUpdateLoop()
+        {
+            var t = new Thread(delegate()
+            {
+                // 延迟 60 秒：避开启动期的设备枚举/界面初始化
+                Thread.Sleep(60 * 1000);
+                bool first = true;
+                while (true)
+                {
+                    try
+                    {
+                        if (cfg.AutoUpdate) SilentUpdateCheck();
+                        else if (first) CheckAndOfferUpdate();   // 没开自动更新：本次启动检查一次
+                    }
+                    catch (Exception ex) { Log("自动更新检查异常：" + ex.Message); }
+                    first = false;
+                    Thread.Sleep(12 * 3600 * 1000);
+                }
+            });
+            t.IsBackground = true;
+            t.Name = "AutoUpdate";
+            t.Start();
+        }
+
+        // —— 未开启自动更新时：启动检查一次 → 主窗口提示条 ——
+        string offerVer, offerNotes, offerUrl;
+        long offerSize;
+        bool bannerDismissed;
+
+        void CheckAndOfferUpdate()
+        {
+            string json = DownloadManifest();
+            string ver = JsonField(json, "version");
+            string url = JsonField(json, "exe_url");
+            string notes = JsonField(json, "notes");
+            long size = 0;
+            long.TryParse(JsonField(json, "size"), out size);
+            if (string.IsNullOrEmpty(ver) || string.IsNullOrEmpty(url)) return;
+            if (CompareVersion(ver, AppInfo.Version) <= 0)
+            {
+                Log("启动检查：已是最新 v" + AppInfo.Version);
+                return;
+            }
+            offerVer = ver; offerUrl = url; offerSize = size; offerNotes = notes;
+            Log("启动检查：发现新版本 v" + ver + "，在主窗口显示更新提示条");
+            ShowOfferBanner();
+        }
+
+        void ShowOfferBanner()
+        {
+            if (offerVer == null || bannerDismissed || form == null) return;
+            form.ShowUpdateBanner(offerVer, offerNotes,
+                delegate { OnBannerUpdateClicked(); },
+                delegate { bannerDismissed = true; });
+        }
+
+        void OnBannerUpdateClicked()
+        {
+            if (offerVer == null) return;
+            try { form.SetUpdateBannerText("正在下载 v" + offerVer + " …"); } catch { }
+            ApplyUpdate(offerUrl, offerVer, offerSize);
+        }
+
+        void SilentUpdateCheck()
+        {
+            string dir = Path.Combine(root, "update");
+            string pendingExe = Path.Combine(dir, "pending.exe");
+            string pendingTxt = Path.Combine(dir, "pending.txt");
+            if (File.Exists(pendingExe)) return;   // 已有待应用的更新包
+
+            string json = DownloadManifest();      // 内部单源 12 秒超时
+            string ver = JsonField(json, "version");
+            string url = JsonField(json, "exe_url");
+            string sizeStr = JsonField(json, "size");
+            long expectSize = 0;
+            long.TryParse(sizeStr, out expectSize);
+            if (string.IsNullOrEmpty(ver) || string.IsNullOrEmpty(url)) return;
+
+            if (CompareVersion(ver, AppInfo.Version) <= 0)
+            {
+                Log("静默更新检查：已是最新 v" + AppInfo.Version);
+                return;
+            }
+
+            Log("静默更新：发现新版本 v" + ver + "，后台下载…");
+            try { Directory.CreateDirectory(dir); }
+            catch (Exception ex) { Log("静默更新创建目录失败：" + ex.Message); return; }
+
+            string tmp = pendingExe + ".dl";
+            bool dlFailed = false;
+            Exception dlError = null;
+            try
+            {
+                using (var wc = new System.Net.WebClient())
+                {
+                    wc.Headers.Add("User-Agent", "HeadsetAudioSwitch/" + AppInfo.Version);
+                    var done = new ManualResetEvent(false);
+                    wc.DownloadFileCompleted += delegate(object s2, System.ComponentModel.AsyncCompletedEventArgs e2)
+                    {
+                        dlFailed = e2.Error != null || e2.Cancelled;
+                        dlError = e2.Error;
+                        done.Set();
+                    };
+                    wc.DownloadFileAsync(new Uri(url), tmp);
+                    if (!done.WaitOne(180000))
+                    {
+                        try { wc.CancelAsync(); } catch { }
+                        Log("静默更新：下载超时，放弃本次（下次重试）");
+                        try { File.Delete(tmp); } catch { }
+                        return;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log("静默更新：下载异常 " + ex.Message);
+                try { File.Delete(tmp); } catch { }
+                return;
+            }
+            if (dlFailed)
+            {
+                Log("静默更新：下载失败 " + (dlError != null ? dlError.Message : "已取消"));
+                try { File.Delete(tmp); } catch { }
+                return;
+            }
+
+            var fi = new FileInfo(tmp);
+            if (expectSize > 0 && fi.Length != expectSize)
+            {
+                Log("静默更新：包大小不符（期望 " + expectSize + "，实际 " + fi.Length + "），放弃");
+                try { File.Delete(tmp); } catch { }
+                return;
+            }
+            try
+            {
+                if (File.Exists(pendingExe)) File.Delete(pendingExe);
+                File.Move(tmp, pendingExe);
+                File.WriteAllText(pendingTxt, ver, Encoding.UTF8);
+                Log("静默更新：v" + ver + " 已下载，下次启动自动应用");
+            }
+            catch (Exception ex)
+            {
+                Log("静默更新：保存更新包失败 " + ex.Message);
+                try { File.Delete(tmp); } catch { }
+            }
+        }
+
         void ApplyUpdate(string url, string ver, long expectSize)
         {
             try
@@ -2758,8 +2950,11 @@ namespace Has
                     wc.DownloadProgressChanged += delegate(object s2, System.Net.DownloadProgressChangedEventArgs e2)
                     {
                         if (form != null)
+                        {
                             form.UpdateProgress("正在下载 v" + ver + " … " + e2.ProgressPercentage + "%",
                                 e2.ProgressPercentage);
+                            form.SetUpdateBannerText("正在下载 v" + ver + " … " + e2.ProgressPercentage + "%");
+                        }
                     };
                     bool failed = false;
                     Exception downloadError = null;
@@ -2810,23 +3005,21 @@ namespace Has
                 sb.AppendLine("timeout /t 1 /nobreak >nul");
                 sb.AppendLine("goto retry");
                 sb.AppendLine(":ok");
-                sb.AppendLine("start \"\" \"!DST!\"");
+                sb.AppendLine("ping -n 3 127.0.0.1 >nul");
+                sb.AppendLine("start \"\" \"!DST!\" --after-update");
                 sb.AppendLine("del \"!SRC!\" >nul 2>&1");
                 sb.AppendLine("del \"%~f0\"");
                 sb.AppendLine("exit /b 0");
                 sb.AppendLine(":fail");
                 sb.AppendLine("echo [%DATE% %TIME%] update failed: target locked > \"!DST!.update.log\"");
-                sb.AppendLine("start \"\" \"!DST!\"");
+                sb.AppendLine("start \"\" \"!DST!\" --after-update");
                 sb.AppendLine("del \"%~f0\"");
                 sb.AppendLine("exit /b 1");
                 System.IO.File.WriteAllText(bat, sb.ToString(), Encoding.Default);
                 Log("已下载 v" + ver + "，准备重启完成更新");
                 if (form != null) form.UpdateProgress("更新已就绪，程序即将重启…", 100);
                 if (form == null) Balloon("正在更新到 v" + ver + "，程序即将重启…");
-                var psi = new System.Diagnostics.ProcessStartInfo(bat);
-                psi.WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden;
-                psi.UseShellExecute = true;
-                System.Diagnostics.Process.Start(psi);
+                Entry.RunBat(bat);   // 显式 cmd 执行（不走 .bat 关联）
                 Thread.Sleep(600);   // 让气泡先显示出来（bat 会自己等到文件可写）
                 Exit();              // 走正常退出（含排空与关句柄），不强制结束
             }
@@ -2843,7 +3036,7 @@ namespace Has
     // MAJOR 架构级变更 / MINOR 新增功能 / PATCH 修 bug
     public static class AppInfo
     {
-        public const string Version = "1.3.46";
+        public const string Version = "1.3.48";
         public const string BuildDate = "2026-12-08";
 
         /// <summary>
@@ -2949,6 +3142,87 @@ class Entry
         /// 必须在加载 WPF 之前调用（策略对后续的加载生效）。
         /// 失败不报错：老系统不支持或已被其它策略锁定，程序照常运行。
         /// </summary>
+        /// <summary>
+        /// 下次启动时应用静默下载的更新：<root>\update\pending.exe + pending.txt（版本号）。
+        /// 返回 true 表示已交给批处理替换、当前进程应立即退出。
+        /// 只尝试一次（先删 pending.txt）：替换失败也不会陷入"每次启动都闪退"的循环。
+        /// </summary>
+        static bool TryApplyPendingUpdate()
+        {
+            string root = EarlyRoot();
+            string dir = Path.Combine(root, "update");
+            string pendingExe = Path.Combine(dir, "pending.exe");
+            string pendingTxt = Path.Combine(dir, "pending.txt");
+            if (!File.Exists(pendingExe) || !File.Exists(pendingTxt)) return false;
+
+            string ver = "";
+            try { ver = File.ReadAllText(pendingTxt, Encoding.UTF8).Trim(); } catch { }
+            try { File.Delete(pendingTxt); } catch { }
+
+            if (string.IsNullOrEmpty(ver) || App.CompareVersion(ver, AppInfo.Version) <= 0)
+            {
+                try { File.Delete(pendingExe); } catch { }
+                return false;
+            }
+
+            try
+            {
+                string self = Application.ExecutablePath;
+                string bat = Path.Combine(Path.GetTempPath(), "hs_apply_pending.bat");
+                var sb = new StringBuilder();
+                sb.AppendLine("@echo off");
+                sb.AppendLine("setlocal enabledelayedexpansion");
+                sb.AppendLine("set SRC=" + pendingExe);
+                sb.AppendLine("set DST=" + self);
+                // 本进程此刻还没初始化 HID，几乎立刻退出；仍保留重试兜底（杀软/索引占用）
+                sb.AppendLine("set n=0");
+                sb.AppendLine(":retry");
+                sb.AppendLine("copy /y \"!SRC!\" \"!DST!\" >nul 2>&1");
+                sb.AppendLine("if not errorlevel 1 goto ok");
+                sb.AppendLine("set /a n+=1");
+                sb.AppendLine("if !n! geq 30 goto fail");
+                sb.AppendLine("timeout /t 1 /nobreak >nul");
+                sb.AppendLine("goto retry");
+                sb.AppendLine(":ok");
+                sb.AppendLine("ping -n 3 127.0.0.1 >nul");
+                sb.AppendLine("start \"\" \"!DST!\" --after-update");
+                sb.AppendLine("del \"!SRC!\" >nul 2>&1");
+                sb.AppendLine("del \"%~f0\"");
+                sb.AppendLine("exit /b 0");
+                sb.AppendLine(":fail");
+                sb.AppendLine("ping -n 3 127.0.0.1 >nul");
+                sb.AppendLine("start \"\" \"!DST!\" --after-update");
+                sb.AppendLine("del \"%~f0\"");
+                sb.AppendLine("exit /b 1");
+                File.WriteAllText(bat, sb.ToString(), Encoding.Default);
+                TryLog(root, "INFO", "应用静默更新 v" + ver + "：替换并重启");
+                RunBat(bat);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                TryLog(root, "ERR", "应用静默更新失败：" + ex.Message);
+                try { File.Delete(pendingExe); } catch { }
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 显式用 cmd.exe 执行批处理。
+        /// 不要 Process.Start(bat) 直接启动：那走系统 .bat 文件关联，
+        /// 关联被第三方工具改过时会“打开而不执行”（实测替换没发生、批处理也没有跑）。
+        /// </summary>
+        internal static void RunBat(string bat)
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo();
+            psi.FileName = "cmd.exe";
+            psi.Arguments = "/c \"\"" + bat + "\"\"";
+            psi.WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden;
+            psi.CreateNoWindow = true;
+            psi.UseShellExecute = false;
+            System.Diagnostics.Process.Start(psi);
+        }
+
         static string EarlyRoot()
         {
             try { return Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location); }
@@ -3003,8 +3277,36 @@ class Entry
         [STAThread]
         public static void Main(string[] args)
         {
+            // 最早诊断：确认进程真的被拉起、参数是什么（更新重启链路排查）
+            try
+            {
+                File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "switch.log"),
+                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " [TRACE] Main 进入 args="
+                    + (args == null || args.Length == 0 ? "(无)" : string.Join(" ", args)) + "\r\n",
+                    Encoding.UTF8);
+            }
+            catch { }
+
             bool created;
             singleInstance = new Mutex(true, "Local\\HeadsetAudioSwitch.SingleInstance", out created);
+            bool afterUpdate = false;
+            if (args != null)
+            {
+                foreach (string a in args)
+                    if (string.Equals(a, "--after-update", StringComparison.OrdinalIgnoreCase)) afterUpdate = true;
+            }
+            if (!created && afterUpdate)
+            {
+                // 更新重启：批处理刚 copy 完就 start，旧实例可能还在退出尾声
+                // （文件已可写但互斥量还没释放）。等它退干净再抢锁，避免误走"已有实例 → 退出"。
+                for (int i = 0; i < 20; i++)
+                {
+                    Thread.Sleep(400);
+                    try { singleInstance.Dispose(); } catch { }
+                    singleInstance = new Mutex(true, "Local\\HeadsetAudioSwitch.SingleInstance", out created);
+                    if (created) break;
+                }
+            }
             if (!created)
             {
                 // 已有实例在跑：支持用命令行通知它退出或打开界面
@@ -3035,6 +3337,17 @@ class Entry
                 }
                 return;
             }
+
+            // 启动诊断：记录参数与单实例锁结果（更新重启问题排查用）
+            try
+            {
+                TryLog(EarlyRoot(), "INFO", "进程启动 args=" + (args == null || args.Length == 0 ? "(无)" : string.Join(" ", args))
+                    + " afterUpdate=" + afterUpdate + " created=" + created);
+            }
+            catch { }
+
+            // 有静默下载好的更新：先替换自身并重启（新进程完成真正启动）
+            try { if (TryApplyPendingUpdate()) return; } catch { }
 
             try { SetProcessDPIAware(); } catch { }
 

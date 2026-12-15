@@ -1458,6 +1458,54 @@ namespace HeadsetUi
             root.Children.Add(body);
             root.Children.Add(BuildFooter());
 
+            // 更新提示条：叠加在内容区顶部（可关闭；主窗口的任意页面都能看到）
+            _updateBanner = new WC.Border();
+            _updateBanner.Background = new WM.SolidColorBrush(Theme.Card);
+            _updateBanner.BorderBrush = new WM.SolidColorBrush(Theme.Accent);
+            _updateBanner.BorderThickness = new W.Thickness(1);
+            _updateBanner.CornerRadius = new W.CornerRadius(10);
+            _updateBanner.Padding = new W.Thickness(16, 12, 12, 12);
+            _updateBanner.Margin = new W.Thickness(180 + 24, 10, 24, 0);
+            _updateBanner.VerticalAlignment = W.VerticalAlignment.Top;
+            _updateBanner.Visibility = W.Visibility.Collapsed;
+            _updateBanner.SetValue(WC.Panel.ZIndexProperty, 100);
+            WC.Grid.SetRow(_updateBanner, 1);
+
+            var bGrid = new WC.Grid();
+            bGrid.ColumnDefinitions.Add(new WC.ColumnDefinition { Width = new W.GridLength(1, W.GridUnitType.Star) });
+            bGrid.ColumnDefinitions.Add(new WC.ColumnDefinition { Width = W.GridLength.Auto });
+
+            var bStack = new WC.StackPanel();
+            _bannerTitle = Theme.Text("发现新版本", 13, true, Theme.Accent);
+            bStack.Children.Add(_bannerTitle);
+            _bannerNotes = Theme.Text("", 12, false, Theme.FgDim);
+            _bannerNotes.TextWrapping = W.TextWrapping.Wrap;
+            _bannerNotes.MaxHeight = 76;
+            _bannerNotes.Margin = new W.Thickness(0, 4, 0, 0);
+            bStack.Children.Add(_bannerNotes);
+            bGrid.Children.Add(bStack);
+
+            var bBtns = new WC.StackPanel();
+            bBtns.Orientation = WC.Orientation.Horizontal;
+            bBtns.VerticalAlignment = W.VerticalAlignment.Center;
+            bBtns.Margin = new W.Thickness(12, 0, 0, 0);
+            var btnGo = Theme.PrimaryButton("立即更新", delegate
+            {
+                if (_bannerUpdateAction != null) _bannerUpdateAction();
+            });
+            btnGo.Margin = new W.Thickness(0, 0, 8, 0);
+            bBtns.Children.Add(btnGo);
+            bBtns.Children.Add(Theme.GhostButton("关闭", delegate
+            {
+                HideUpdateBanner();
+                if (_bannerClosedAction != null) _bannerClosedAction();
+            }));
+            WC.Grid.SetColumn(bBtns, 1);
+            bGrid.Children.Add(bBtns);
+
+            _updateBanner.Child = bGrid;
+            root.Children.Add(_updateBanner);
+
             shell.Child = root;
             Content = shell;
 
@@ -1884,6 +1932,17 @@ namespace HeadsetUi
             cStart.Child = iStart;
             root.Children.Add(cStart);
 
+            // 后台自动更新：开关由用户决定
+            var cAuto = Theme.CardBox();
+            cAuto.Margin = new W.Thickness(0, 16, 0, 0);
+            var iAuto = new WC.StackPanel();
+            _chkAutoUpdate = new ToggleSwitch("后台自动更新",
+                "开启：后台静默下载新版本，下次启动自动生效；关闭：启动时只检查一次，在主窗口顶部显示提示条，由你决定是否更新");
+            _chkAutoUpdate.Changed += delegate { MarkDirty(); };
+            iAuto.Children.Add(_chkAutoUpdate);
+            cAuto.Child = iAuto;
+            root.Children.Add(cAuto);
+
             // 切换模式
             var c3 = Theme.CardBox();
             c3.Margin = new W.Thickness(0, 16, 0, 0);
@@ -2121,7 +2180,15 @@ namespace HeadsetUi
         // 关于页
         public WC.TextBlock _txtVersion;
         public ToggleSwitch _chkStartup;
+        public ToggleSwitch _chkAutoUpdate;
         WC.Border _btnApply;
+
+        // 更新提示条（叠加在主窗口内容区顶部，可关闭）
+        WC.Border _updateBanner;
+        WC.TextBlock _bannerTitle;
+        WC.TextBlock _bannerNotes;
+        Action _bannerUpdateAction;
+        Action _bannerClosedAction;
         WC.Border _btnUpdate;
         WC.TextBlock _updateText;
         WC.ProgressBar _updateBar;
@@ -2341,6 +2408,48 @@ namespace HeadsetUi
             _fakeProgress = null;
         }
 
+        /// <summary>后台自动更新开关的当前值</summary>
+        public bool AutoUpdateEnabled
+        {
+            get { return _chkAutoUpdate != null && _chkAutoUpdate.IsOn; }
+        }
+
+        /// <summary>显示更新提示条（主窗口叠加，可关闭）。onUpdate 为「立即更新」回调</summary>
+        public void ShowUpdateBanner(string ver, string notes, Action onUpdate, Action onClosed)
+        {
+            if (!Dispatcher.CheckAccess())
+            {
+                try { Dispatcher.BeginInvoke(new Action(delegate { ShowUpdateBanner(ver, notes, onUpdate, onClosed); })); } catch { }
+                return;
+            }
+            _bannerUpdateAction = onUpdate;
+            _bannerClosedAction = onClosed;
+            if (_bannerTitle != null) _bannerTitle.Text = "发现新版本 v" + ver;
+            if (_bannerNotes != null) _bannerNotes.Text = string.IsNullOrEmpty(notes) ? "有新版本可用" : notes;
+            if (_updateBanner != null) _updateBanner.Visibility = W.Visibility.Visible;
+        }
+
+        /// <summary>更新提示条文字（如下载进度）</summary>
+        public void SetUpdateBannerText(string text)
+        {
+            if (!Dispatcher.CheckAccess())
+            {
+                try { Dispatcher.BeginInvoke(new Action(delegate { SetUpdateBannerText(text); })); } catch { }
+                return;
+            }
+            if (_bannerTitle != null) _bannerTitle.Text = text;
+        }
+
+        public void HideUpdateBanner()
+        {
+            if (!Dispatcher.CheckAccess())
+            {
+                try { Dispatcher.BeginInvoke(new Action(HideUpdateBanner)); } catch { }
+                return;
+            }
+            if (_updateBanner != null) _updateBanner.Visibility = W.Visibility.Collapsed;
+        }
+
         /// <summary>检查更新/下载期间禁用按钮并变淡，结束后恢复</summary>
         public void SetUpdateBusy(bool busy)
         {
@@ -2418,6 +2527,7 @@ namespace HeadsetUi
                 if (_chkMic != null) _chkMic.IsOn = cfg.MicEnabled;
                 if (_chkGuard != null) _chkGuard.IsOn = cfg.MicGuard;
                 if (_chkSync != null) _chkSync.IsOn = cfg.SyncOnStart;
+                if (_chkAutoUpdate != null) _chkAutoUpdate.IsOn = cfg.AutoUpdate;
                 // 自启的真实状态在文件系统里（启动文件夹的快捷方式），不在 config.ini
                 if (_chkStartup != null) _chkStartup.IsOn = StartupShortcutExists();
             }
