@@ -2583,6 +2583,22 @@ namespace Has
             "https://raw.githubusercontent.com/Rinmoonrobot27K/headset-audio-switch-releases/main/version.json"
         };
 
+        /// <summary>
+        /// 带超时的 HTTP GET。WebClient 没有超时设置，默认单源 100 秒，
+        /// 两个源卡满就是 200 秒——用户点「检查更新」后进度条能一直停在 90% 看着像卡死。
+        /// </summary>
+        static string HttpGetText(string url, int timeoutMs)
+        {
+            var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
+            req.Method = "GET";
+            req.UserAgent = "HeadsetAudioSwitch/" + AppInfo.Version;
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
+            using (var resp = (System.Net.HttpWebResponse)req.GetResponse())
+            using (var sr = new System.IO.StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                return sr.ReadToEnd();
+        }
+
         // 两个源都读，取版本号较大的那份。
         // 两个 CDN 的缓存刷新时间不同（实测 jsdelivr 和 raw 会错开几分钟），
         // 只信第一个源会漏掉更新
@@ -2594,13 +2610,7 @@ namespace Has
             {
                 try
                 {
-                    string json;
-                    using (var wc = new System.Net.WebClient())
-                    {
-                        wc.Encoding = Encoding.UTF8;
-                        wc.Headers.Add("User-Agent", "HeadsetAudioSwitch/" + AppInfo.Version);
-                        json = wc.DownloadString(u);
-                    }
+                    string json = HttpGetText(u, 12000);
                     string v = JsonField(json, "version");
                     if (string.IsNullOrEmpty(v)) continue;
                     if (best == null || CompareVersion(v, bestVer) > 0) { best = json; bestVer = v; }
@@ -2639,12 +2649,24 @@ namespace Has
             try { tray.ShowBalloonTip(4000, "耳机音频切换", msg, ToolTipIcon.Info); } catch { }
         }
 
+        // 0=空闲 1=进行中。连点会并发起多个检查/下载线程，进度回调互相覆盖，
+        // 甚至叠出多个更新确认框。
+        int updateBusy;
+
         void CheckUpdate(bool silent)
         {
+            if (System.Threading.Interlocked.Exchange(ref updateBusy, 1) == 1)
+            {
+                // 已经开始过就不重复开：按钮此时已置灰，这里兜住其它可能的重复调用
+                return;
+            }
+            if (!silent && form != null) form.SetUpdateBusy(true);
+
             Thread t = new Thread(delegate()
             {
                 try
                 {
+                    Log("开始检查更新");
                     if (!silent && form != null)
                     {
                         form.ResetProgress();
@@ -2666,6 +2688,7 @@ namespace Has
                     }
                     if (CompareVersion(ver, AppInfo.Version) <= 0)
                     {
+                        Log("检查更新完成：已是最新 v" + AppInfo.Version);
                         if (!silent && form != null)
                             form.UpdateProgress("已是最新版本 v" + AppInfo.Version, 100);
                         else if (!silent) Balloon("已是最新版本 v" + AppInfo.Version);
@@ -2711,6 +2734,11 @@ namespace Has
                     Log("检查更新失败：" + ex.Message);
                     if (!silent && form != null) form.UpdateProgress("检查更新失败：" + ex.Message, 100);
                     else if (!silent) Balloon("检查更新失败：无法连接 GitHub\n" + ex.Message);
+                }
+                finally
+                {
+                    System.Threading.Interlocked.Exchange(ref updateBusy, 0);
+                    if (!silent && form != null) form.SetUpdateBusy(false);
                 }
             });
             t.IsBackground = true;
@@ -2815,7 +2843,7 @@ namespace Has
     // MAJOR 架构级变更 / MINOR 新增功能 / PATCH 修 bug
     public static class AppInfo
     {
-        public const string Version = "1.3.44";
+        public const string Version = "1.3.46";
         public const string BuildDate = "2026-12-08";
 
         /// <summary>

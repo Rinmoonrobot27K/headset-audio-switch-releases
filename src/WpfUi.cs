@@ -1993,9 +1993,9 @@ namespace HeadsetUi
             var btnRow = new WC.StackPanel();
             btnRow.Orientation = WC.Orientation.Horizontal;
             btnRow.Margin = new W.Thickness(0, 16, 0, 0);
-            var upd = Theme.PrimaryButton("检查更新", delegate { if (OnCheckUpdate != null) OnCheckUpdate(); });
-            upd.Margin = new W.Thickness(0, 0, 8, 0);
-            btnRow.Children.Add(upd);
+            _btnUpdate = Theme.PrimaryButton("检查更新", delegate { if (OnCheckUpdate != null) OnCheckUpdate(); });
+            _btnUpdate.Margin = new W.Thickness(0, 0, 8, 0);
+            btnRow.Children.Add(_btnUpdate);
             btnRow.Children.Add(Theme.GhostButton("打开项目主页", delegate
             {
                 try { System.Diagnostics.Process.Start("https://github.com/Rinmoonrobot27K/headset-audio-switch-releases"); } catch { }
@@ -2122,6 +2122,7 @@ namespace HeadsetUi
         public WC.TextBlock _txtVersion;
         public ToggleSwitch _chkStartup;
         WC.Border _btnApply;
+        WC.Border _btnUpdate;
         WC.TextBlock _updateText;
         WC.ProgressBar _updateBar;
         System.Windows.Threading.DispatcherTimer _fakeProgress;
@@ -2338,6 +2339,19 @@ namespace HeadsetUi
             if (_fakeProgress == null) return;
             _fakeProgress.Stop();
             _fakeProgress = null;
+        }
+
+        /// <summary>检查更新/下载期间禁用按钮并变淡，结束后恢复</summary>
+        public void SetUpdateBusy(bool busy)
+        {
+            if (!Dispatcher.CheckAccess())
+            {
+                try { Dispatcher.BeginInvoke(new Action(delegate { SetUpdateBusy(busy); })); } catch { }
+                return;
+            }
+            if (_btnUpdate == null) return;
+            _btnUpdate.IsHitTestVisible = !busy;
+            _btnUpdate.Opacity = busy ? 0.45 : 1.0;
         }
 
         /// <summary>收起进度区（下次检查前清场）</summary>
