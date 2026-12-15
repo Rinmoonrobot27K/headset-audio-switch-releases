@@ -2644,6 +2644,25 @@ namespace Has
         // 只信第一个源会漏掉更新
         string DownloadManifest()
         {
+            // 快捷路径：GitHub API 的 releases/latest 是实时的，先拿最新 tag，
+            // 再按 tag 取 jsdelivr 清单（@tag 路径没有 @main 那种分支解析长缓存）。
+            // 实测 @main 会一直返回发版前的旧 version.json（缓存按分支解析），
+            // 而 @v1.3.49 这种具体 tag 立即可取。
+            try
+            {
+                string rel = HttpGetText(
+                    "https://api.github.com/repos/Rinmoonrobot27K/headset-audio-switch-releases/releases/latest", 8000);
+                string tag = JsonField(rel, "tag_name");
+                if (!string.IsNullOrEmpty(tag))
+                {
+                    string byTag = HttpGetText(
+                        "https://cdn.jsdelivr.net/gh/Rinmoonrobot27K/headset-audio-switch-releases@" + tag + "/version.json", 8000);
+                    string v = JsonField(byTag, "version");
+                    if (!string.IsNullOrEmpty(v)) return byTag;
+                }
+            }
+            catch { }   // API 限流/不可达 -> 走原路径
+
             string best = null, bestVer = null;
             Exception last = null;
             foreach (string u in UpdateManifests)
@@ -3036,7 +3055,7 @@ namespace Has
     // MAJOR 架构级变更 / MINOR 新增功能 / PATCH 修 bug
     public static class AppInfo
     {
-        public const string Version = "1.3.49";
+        public const string Version = "1.3.50";
         public const string BuildDate = "2026-12-08";
 
         /// <summary>

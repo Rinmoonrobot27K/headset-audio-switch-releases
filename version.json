@@ -1,7 +1,7 @@
 {
-  "version": "1.3.49",
+  "version": "1.3.50",
   "exe_url": "https://raw.githubusercontent.com/Rinmoonrobot27K/headset-audio-switch-releases/main/HeadsetAudioSwitch.exe",
-  "notes": "日志页新增过滤/搜索：空格分隔多关键字（如 ERR 启动），实时筛选，清空恢复；另修复发布缓存刷新",
-  "date": "2026-12-15 18:19",
-  "size": 148992
+  "notes": "更新检查改走 GitHub API releases/latest + jsDelivr @tag（绕开 @main 长缓存）；日志过滤/搜索；自动更新开关与提示条",
+  "date": "2026-12-15 18:24",
+  "size": 149504
 }
