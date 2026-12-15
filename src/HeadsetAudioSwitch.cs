@@ -3036,7 +3036,7 @@ namespace Has
     // MAJOR 架构级变更 / MINOR 新增功能 / PATCH 修 bug
     public static class AppInfo
     {
-        public const string Version = "1.3.48";
+        public const string Version = "1.3.49";
         public const string BuildDate = "2026-12-08";
 
         /// <summary>

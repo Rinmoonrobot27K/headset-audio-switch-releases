@@ -1358,6 +1358,12 @@ namespace HeadsetUi
         readonly Dictionary<string, WC.Border> _navItems = new Dictionary<string, WC.Border>();
         string _current = "设备";
 
+        // —— 日志搜索/过滤 ——
+        WC.TextBox _logSearch;
+        readonly System.Collections.Generic.List<string> _logLines =
+            new System.Collections.Generic.List<string>();
+        string _logFilter = "";
+
         // —— 标题栏状态 ——
         WC.Border _dot;
         WC.TextBlock _stateText;
@@ -1977,8 +1983,37 @@ namespace HeadsetUi
 
             var card = Theme.CardBox(12, 8);
             var grid = new WC.Grid();
-            grid.RowDefinitions.Add(new WC.RowDefinition());
-            grid.RowDefinitions.Add(new WC.RowDefinition { Height = W.GridLength.Auto });
+            grid.RowDefinitions.Add(new WC.RowDefinition { Height = W.GridLength.Auto });   // 搜索框
+            grid.RowDefinitions.Add(new WC.RowDefinition());                                 // 日志正文
+            grid.RowDefinitions.Add(new WC.RowDefinition { Height = W.GridLength.Auto });  // 按钮
+
+            // 过滤框：空格分隔多个关键字（AND 匹配，忽略大小写）；输入即重建，留空显示全部
+            _logSearch = Theme.Input("");
+            _logSearch.Margin = new W.Thickness(0, 0, 8, 0);
+            _logSearch.ToolTip = "过滤日志：空格分隔多个关键字（同时满足），如：ERR 启动";
+            _logSearch.TextChanged += delegate
+            {
+                _logFilter = (_logSearch.Text ?? "").Trim();
+                RebuildLogView();
+            };
+            var searchRow = new WC.Grid();
+            searchRow.ColumnDefinitions.Add(new WC.ColumnDefinition { Width = W.GridLength.Auto });
+            searchRow.ColumnDefinitions.Add(new WC.ColumnDefinition());
+            searchRow.ColumnDefinitions.Add(new WC.ColumnDefinition { Width = W.GridLength.Auto });
+            var lblFilter = Theme.Text("过滤", 12, false, Theme.FgDim);
+            lblFilter.VerticalAlignment = W.VerticalAlignment.Center;
+            lblFilter.Margin = new W.Thickness(0, 0, 10, 0);
+            searchRow.Children.Add(lblFilter);
+            WC.Grid.SetColumn(_logSearch, 1);
+            searchRow.Children.Add(_logSearch);
+            var btnClear = Theme.GhostButton("清空", delegate
+            {
+                try { if (_logSearch != null) _logSearch.Text = ""; } catch { }
+            });
+            WC.Grid.SetColumn(btnClear, 2);
+            searchRow.Children.Add(btnClear);
+            WC.Grid.SetRow(searchRow, 0);
+            grid.Children.Add(searchRow);
 
             _txtLog = new WC.TextBox();
             _txtLog.IsReadOnly = true;
@@ -1993,7 +2028,7 @@ namespace HeadsetUi
             _txtLog.Resources.Add(typeof(WC.Primitives.ScrollBar), SlimScroll.Style());
             _txtLog.TextWrapping = W.TextWrapping.NoWrap;
             _txtLog.Padding = new W.Thickness(10);
-            WC.Grid.SetRow(_txtLog, 0);
+            WC.Grid.SetRow(_txtLog, 1);
             grid.Children.Add(_txtLog);
 
             var btns = new WC.StackPanel();
@@ -2015,7 +2050,7 @@ namespace HeadsetUi
                 }
                 catch { }
             }));
-            WC.Grid.SetRow(btns, 1);
+            WC.Grid.SetRow(btns, 2);
             grid.Children.Add(btns);
 
             card.Child = grid;
@@ -2203,6 +2238,9 @@ namespace HeadsetUi
         public void AppendLog(string line)
         {
             if (_txtLog == null) return;
+            _logLines.Add(line);
+            if (_logLines.Count > 4000) _logLines.RemoveRange(0, 2000);
+            if (!MatchLogLine(line)) return;   // 不匹配当前过滤条件：只留底，不显示
             _txtLog.AppendText(line + "\n");
             // 超过 2000 行时截断头部，防止越来越慢
             if (_txtLog.Text.Length > 120000)
@@ -2210,10 +2248,49 @@ namespace HeadsetUi
             _txtLog.ScrollToEnd();
         }
 
-        /// <summary>日志页是否还没有内容</summary>
+        bool MatchLogLine(string line)
+        {
+            if (_logFilter.Length == 0) return true;
+            foreach (string t in _logFilter.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries))
+                if (line.IndexOf(t, StringComparison.OrdinalIgnoreCase) < 0) return false;
+            return true;
+        }
+
+        /// <summary>按当前过滤条件重建日志显示（从 _logLines 全量重算）</summary>
+        void RebuildLogView()
+        {
+            if (_txtLog == null) return;
+            try
+            {
+                var sb = new System.Text.StringBuilder();
+                int shown = 0;
+                for (int i = 0; i < _logLines.Count; i++)
+                {
+                    if (!MatchLogLine(_logLines[i])) continue;
+                    sb.AppendLine(_logLines[i]);
+                    shown++;
+                }
+                if (_logFilter.Length > 0 && shown == 0)
+                    sb.AppendLine("（没有包含 \"" + _logFilter + "\" 的记录）");
+                string text = sb.ToString();
+                if (text.Length > 120000) text = text.Substring(text.Length - 100000);
+                _txtLog.Text = text;
+                try
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        try { _txtLog.ScrollToEnd(); } catch { }
+                    }), System.Windows.Threading.DispatcherPriority.Background);
+                }
+                catch { }
+            }
+            catch { }
+        }
+
+        /// <summary>日志页是否还没有内容（以内存中的行数为准，不受过滤影响）</summary>
         public bool LogEmpty
         {
-            get { try { return _txtLog == null || _txtLog.Text.Length == 0; } catch { return true; } }
+            get { try { return _txtLog == null || _logLines.Count == 0; } catch { return true; } }
         }
 
         /// <summary>
@@ -2229,17 +2306,9 @@ namespace HeadsetUi
                 string[] lines = System.IO.File.ReadAllLines(path);
                 if (lines.Length == 0) return;
                 int from = Math.Max(0, lines.Length - maxLines);
-                var sb = new System.Text.StringBuilder();
-                for (int i = from; i < lines.Length; i++) sb.AppendLine(lines[i]);
-                _txtLog.Text = sb.ToString();
-                try
-                {
-                    Dispatcher.BeginInvoke(new Action(delegate
-                    {
-                        try { _txtLog.ScrollToEnd(); } catch { }
-                    }), System.Windows.Threading.DispatcherPriority.Background);
-                }
-                catch { }
+                _logLines.Clear();
+                for (int i = from; i < lines.Length; i++) _logLines.Add(lines[i]);
+                RebuildLogView();
             }
             catch { }
         }

@@ -160,11 +160,16 @@ foreach ($repo in $Repos) {
 # 刷新 jsDelivr 缓存：它把 @main 引用缓存很久（实测发版后还返回旧版本），
 # 客户端更新检查（主源就是 jsDelivr）要等缓存自然过期才看得到新版本。
 # purge 接口调用后立即生效。
+# 经验：GitHub raw 传播有延迟，purge 太早会回源到旧内容并重新缓存 ——
+# 所以连续 purge 2 次（间隔 2 秒），第二次一定拿到已传播的新文件。
 try {
     $purge = "https://purge.jsdelivr.net/gh/Rinmoonrobot27K/headset-audio-switch-releases@main/version.json"
-    $r = Invoke-RestMethod -Uri $purge -TimeoutSec 30 -Headers @{ 'User-Agent' = 'HeadsetAudioSwitch-release' }
-    if ($r.status -eq 'finished') { Write-Host "已刷新 jsDelivr 缓存" -ForegroundColor Green }
-    else { Write-Host ("jsDelivr purge 状态: " + $r.status) -ForegroundColor Yellow }
+    for ($pi = 1; $pi -le 2; $pi++) {
+        $r = Invoke-RestMethod -Uri $purge -TimeoutSec 30 -Headers @{ 'User-Agent' = 'HeadsetAudioSwitch-release' }
+        if ($r.status -eq 'finished') { Write-Host ("已刷新 jsDelivr 缓存（第 " + $pi + " 次）") -ForegroundColor Green }
+        else { Write-Host ("jsDelivr purge 状态: " + $r.status) -ForegroundColor Yellow }
+        if ($pi -lt 2) { Start-Sleep -Seconds 2 }
+    }
 }
 catch { Write-Host ("jsDelivr purge 失败（可忽略，缓存会自然过期）: " + $_.Exception.Message) -ForegroundColor Yellow }
 
